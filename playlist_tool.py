@@ -26,7 +26,7 @@ PORT = 8765
 HERE = (os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)
         else os.path.dirname(os.path.abspath(__file__)))
 CACHE_DIR = os.path.join(HERE, 'cache')
-APP_VERSION = '1.1.0'
+APP_VERSION = '1.1.1'
 TAG_WORKERS = int(os.environ.get('M3U_WORKERS') or 8)
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -1072,25 +1072,50 @@ def _dnorm(s):
     return re.sub(r'\s+', ' ', s).strip()
 
 
+ART_STOP = {'cv', 'feat', 'ft', 'from', 'the', 'and', 'with', 'various', 'artists',
+            'unknown', 'va', 'star', 'stars'}
+
+
 def _art_tokens(s):
     """歌手串 -> 名字集合。多值分隔符不统一（, ; / 、 & ×），括号里常有译名/声优"""
     t = _dnorm(s)
-    t = DUP_BR.sub(lambda m: ' ' + m.group(1) + ' ', t)      # 括号内容也算名字（译名/声优）
-    t = re.sub(r'\b(cv|from|feat|ft|with|the)\b\.?\s*[:：]?', ' ', t)
-    parts = re.split(r'[;,/、&×|]+', t)
+    t = DUP_BR.sub(lambda m: '\x00' + m.group(1) + '\x00', t)   # 括号内容也算名字（译名/声优）
+    t = re.sub(r'(?<![a-z])(cv|from|feat|ft|with|the)(?![a-z])\.?\s*[:：]?', ' ', t)
     toks = set()
-    for p in parts:
-        p = re.sub(r'[^0-9a-z\u3040-\u30ff\u3400-\u9fff]+', '', p)
-        if len(p) >= 2 and p not in ('cv', 'feat', 'ft', 'from', 'the'):
-            toks.add(p)
+    for unit in re.split(r'[;,\u3001&\u00d7|\x00]+', t):          # 顿号、&、×、括号
+        unit = unit.replace('\u30fb', '').replace('\uff65', '')   # 中点属于日文名字，不算分隔
+        unit = re.sub(r'[^0-9a-z\u3040-\u30ff\u4e00-\u9fff ]+', ' ', unit).strip()
+        if not unit:
+            continue
+        whole = unit.replace(' ', '')
+        if len(whole) >= 2:
+            toks.add(whole)
+        for w in unit.split():
+            if len(w) >= 2 and w not in ART_STOP:
+                toks.add(w)
     return frozenset(toks)
+
+
+_KW_CACHE = {}
+
+
+def _kw_hit(kw, text):
+    """拉丁词按词边界比对（believe 不该命中 live，forever 不该命中 ver）；中日文才用子串"""
+    if not re.search(r'[a-z]', kw):
+        return kw in text
+    r = _KW_CACHE.get(kw)
+    if r is None:
+        body = re.escape(kw).replace(r'\ ', r'[\s._\-]*')
+        r = re.compile(r'(?<![a-z0-9])' + body + r'(?![a-z])')
+        _KW_CACHE[kw] = r
+    return bool(r.search(text))
 
 
 def _br_class(b, base):
     nb = _dnorm(b)
     for cls, kws in DUP_VER_RULES:
         for kw in kws:
-            if kw in nb:
+            if _kw_hit(kw, nb):
                 return cls, kw.replace(' ', '')
     if any(k in nb for k in DUP_SRC_KW):
         return 'source', ''
@@ -1109,6 +1134,9 @@ def _br_class(b, base):
             if base_kana or base_hanz:
                 return 'alias', ''
     return 'content', ''
+
+
+DUP_DASH = re.compile(r'[-–—~～]\s*([^-–—~～]{1,26}?)\s*[-–—~～]')
 
 
 def _dup_parts(title, opts):
@@ -1133,13 +1161,22 @@ def _dup_parts(title, opts):
                 content.append(_dnorm(inner))
         else:
             content.append(_dnorm(inner))
-    base = DUP_BR.sub(' ', t)
+    body = t
+    for m in DUP_DASH.finditer(t):
+        cls, kw = _br_class(m.group(1), DUP_BR.sub(' ', t))
+        if cls in ('remaster', 'offvocal', 'instrumental', 'size', 'chorus', 'other'):
+            if opts.get(cls, True):
+                sig.add((cls, kw))
+                body = body.replace(m.group(0), ' ')
+            else:
+                content.append(_dnorm(m.group(1)))
+    base = DUP_BR.sub(' ', body)
     if opts.get('merge_alias', True):
         for a in alias:
             if a and a in base:                                   # 括号里的译名已在主体里
                 pass
     def key(x):
-        x = re.sub(r'[\-–—_\.,!?\'"`~:;；、·/\\|]+', '', x)
+        x = re.sub(r'[\-–—_\.,!?\'"`~:;；、·/\\|。，．・（）「」『』〈〉《》【】〔〕…‥]+', '', x)
         return re.sub(r'\s+', '', x)
     bk = key(base)
     d = set()
@@ -1648,11 +1685,12 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 .ditem{display:flex;align-items:center;gap:8px;padding:5px 10px;font-size:12px;border-top:1px solid #1d222c}
 .ditem:first-child{border-top:0}
 .ditem .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#cfd8e8}
-.ditem .ar{width:150px;color:#8e9ab3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}
-.ditem .me{width:78px;color:#7f8aa3;text-align:right;flex:none}
-.ditem .sz{width:64px;color:#6f7891;text-align:right;flex:none}
-.ditem .ex{width:36px;color:#6f7891;flex:none}
-.ditem .dr{width:130px;color:#5f6a80;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}
+.ditem .ar{width:132px;color:#8e9ab3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}
+.ditem .al{width:132px;color:#79859c;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}
+.ditem .me{width:58px;color:#7f8aa3;text-align:right;flex:none}
+.ditem .sz{width:62px;color:#6f7891;text-align:right;flex:none}
+.ditem .ex{width:32px;color:#6f7891;flex:none}
+.ditem .dr{width:112px;color:#5f6a80;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}
 .ditem.keep{background:#16281f}
 .keepbadge{font-size:10px;color:#6ee7a0;border:1px solid #235c3c;border-radius:8px;padding:0 6px;flex:none}
 .dopts{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:2px 16px;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--panel)}
@@ -2320,6 +2358,7 @@ function dupRender(){
             <input type="checkbox" ${on ? 'checked' : ''} onchange="dupCheck(this,${gid})" data-rel="${esc(it.rel)}">
             <span class="nm" title="${esc(it.rel)}">${esc(it.name)}</span>
             <span class="ar" title="${esc(it.artist)}">${esc(it.artist || '—')}</span>
+            <span class="al" title="${esc(it.album)}">${esc(it.album || '—')}</span>
             <span class="me">${it.dur ? mmss(it.dur) : '未知'}</span>
             <span class="sz">${fmtSize(it.size)}</span>
             <span class="ex">${esc(it.ext)}</span>
@@ -2384,9 +2423,62 @@ async function dupMove(){
 """
 
 
+def _duptest():
+    """重复判定的回归用例：改规则前先跑这个，防止把已知坑踩回去"""
+    O = DUP_OPTS_DEFAULT
+    ok = fail = 0
+
+    def check(label, cond):
+        nonlocal ok, fail
+        if cond:
+            ok += 1
+            print('  [OK] %s' % label)
+        else:
+            fail += 1
+            print('  [FAIL] %s' % label)
+
+    P = lambda t: _dup_parts(t, O)
+    # 版本标记只在括号 / 破折号里生效，正文不误伤
+    check('-Instrumental- 被识别为版本', any(c == 'instrumental' for c, _ in P('アリシア -Instrumental-')['sig']))
+    check('-Instrumental- 从主体剥离', P('アリシア -Instrumental-')['base'] == P('アリシア')['base'])
+    check('正文 Live Beyond!! 不当版本', not P('Live Beyond!!')['sig'])
+    check('正文 ALIVE 不当版本', not P('ALIVE')['sig'])
+    check('正文 あいつら全員同窓会 不当版本', not P('あいつら全員同窓会')['sig'])
+    check('括号 (Believe) 不命中 live', not P('曲名 (Believe)')['sig'])
+    check('括号 (Forever) 不命中 ver', not P('曲名 (Forever)')['sig'])
+    check('括号 (Solitude) 不命中 solo', not P('曲名 (Solitude)')['sig'])
+    check('括号 (TV Size) 命中 size', any(c == 'size' for c, _ in P('曲名 (TV Size)')['sig']))
+    check('括号 (全員) 命中 chorus', any(c == 'chorus' for c, _ in P('曲名 (全員)')['sig']))
+    # 译名合并 / 标点归一
+    check('千本桜(千本樱) 与 千本桜 同主体', P('千本桜 (千本樱)')['base'] == P('千本桜')['base'])
+    check('「曲名。」与「曲名」同主体', P('曲名。')['base'] == P('曲名')['base'])
+    check('全角/半角 ペン：力：刀 同主体', P('ペン:力:刀')['base'] == P('ペン：力：刀')['base'])
+    # 区分符不同绝不合并
+    check('Realm of Light/Darkness 区分符不同',
+          P('Between Two Worlds (Realm of Light)')['disc'] != P('Between Two Worlds (Realm of Darkness)')['disc'])
+    check('Symbol △/○ 区分符不同',
+          P('Symbol I：△')['disc'] != P('Symbol I：○')['disc'])
+    check('MOZART KV 216/218 区分符不同',
+          P('MOZART Violin Concerto in A major KV 216')['disc'] != P('MOZART Violin Concerto in A major KV 218')['disc'])
+    # 歌手归一
+    check('带句号/不带句号 是同一歌手',
+          bool(_art_tokens('ずっと真夜中でいいのに。') & _art_tokens('ずっと真夜中でいいのに')))
+    check('Aimer(エメ) 与 Aimer 重叠', bool(_art_tokens('Aimer(エメ)') & _art_tokens('Aimer')))
+    check('CV 括号内名字可匹配', bool(_art_tokens('山田結衣(CV:高橋未奈美)') & _art_tokens('山田結衣')))
+    check('逗号/分号/斜杠/顿号/& 多值拆分',
+          bool(_art_tokens('初音ミク, 鏡音リン') & _art_tokens('鏡音リン; 巡音ルカ')) and
+          bool(_art_tokens('初音ミク/鏡音リン') & _art_tokens('鏡音リン、巡音ルカ')) and
+          bool(_art_tokens('初音ミク & 鏡音リン') & _art_tokens('巡音ルカ, 鏡音リン')))
+    check('日文中点不是分隔符', _art_tokens('アイナ・ジ・エンド') == frozenset({'アイナジエンド'}))
+    print('\n通过 %d / 失败 %d' % (ok, fail))
+    return 0 if not fail else 1
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == '--selftest':
         return selftest()
+    if len(sys.argv) > 1 and sys.argv[1] == '--duptest':
+        return _duptest()
     url = 'http://127.0.0.1:%d/' % PORT
     try:
         srv = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)

@@ -1,0 +1,1605 @@
+# -*- coding: utf-8 -*-
+"""
+HiFi 播放器播放列表工具  (纯 Python 标准库，无第三方依赖)
+
+功能一：勾选卡里的歌曲 -> 生成 m3u（设备路径 A:\\... / 相对路径 / 本机路径可选）
+功能二：把已有 m3u 的盘符批量重写（A:\\ <-> 本机盘符 <-> 相对路径），自动备份
+
+启动：双击 启动.bat，浏览器会自动打开 http://127.0.0.1:8765
+"""
+import ctypes
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+PORT = 8765
+HERE = (os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)
+        else os.path.dirname(os.path.abspath(__file__)))
+CACHE_DIR = os.path.join(HERE, 'cache')
+APP_VERSION = '1.0.0'
+TAG_WORKERS = int(os.environ.get('M3U_WORKERS') or 8)
+JOBS = {}
+JOBS_LOCK = threading.Lock()
+
+AUDIO_EXTS = {
+    '.flac', '.mp3', '.wav', '.dsf', '.dff', '.ape', '.m4a', '.aac', '.ogg',
+    '.opus', '.wma', '.aif', '.aiff', '.wv', '.tak', '.mka', '.mp4', '.m4b', '.alac',
+}
+SKIP_DIRS = {
+    'system volume information', '$recycle.bin', 'recycled', 'found.000',
+    '.trash', '.trashes', '.spotlight-v100', '.fseventsd',
+}
+DRIVE_RE = re.compile(r'^([A-Za-z]):[\\/]')
+_NUM_RE = re.compile(r'(\d+)')
+
+
+# ---------------------------------------------------------------- 基础工具
+def natural_key(s):
+    return [(0, int(t)) if t.isdigit() else (1, t.lower()) for t in _NUM_RE.split(s)]
+
+
+def list_drives():
+    out = []
+    try:
+        bits = ctypes.windll.kernel32.GetLogicalDrives()
+    except Exception:
+        bits = 0
+    type_map = {1: '无效', 2: '可移动磁盘', 3: '本地磁盘', 4: '网络驱动器', 5: '光驱', 6: 'RAM 磁盘'}
+    for i in range(26):
+        if not (bits >> i & 1):
+            continue
+        root = '%s:\\' % chr(65 + i)
+        try:
+            dt = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(root))
+        except Exception:
+            dt = 0
+        label = ''
+        serial = 0
+        try:
+            vol = ctypes.create_unicode_buffer(261)
+            fs = ctypes.create_unicode_buffer(261)
+            sn = ctypes.c_uint(0)
+            ok = ctypes.windll.kernel32.GetVolumeInformationW(
+                ctypes.c_wchar_p(root), vol, 256, ctypes.byref(sn), None, None, fs, 256)
+            label = vol.value or ''
+            if ok:
+                serial = sn.value
+        except Exception:
+            pass
+        free = total = 0
+        if dt in (2, 3, 6):
+            try:
+                import shutil
+                total, _used, free = shutil.disk_usage(root)
+            except Exception:
+                pass
+        out.append({
+            'letter': '%s:' % chr(65 + i), 'root': root,
+            'type': type_map.get(dt, '未知'), 'label': label,
+            'serial': '%08X' % serial if serial else '',
+            'free_gb': round(free / (1024 ** 3), 1) if free else 0,
+            'total_gb': round(total / (1024 ** 3), 1) if total else 0,
+        })
+    return out
+
+
+def volume_id(path):
+    """卷序列号随卡走、不随盘符变，用来认卡"""
+    try:
+        root = os.path.splitdrive(os.path.abspath(path))[0] + '\\'
+        sn = ctypes.c_uint(0)
+        fs = ctypes.create_unicode_buffer(261)
+        ok = ctypes.windll.kernel32.GetVolumeInformationW(
+            ctypes.c_wchar_p(root), None, 0, ctypes.byref(sn), None, None, fs, 256)
+        if ok and sn.value:
+            return 'V%08X' % sn.value
+    except Exception:
+        pass
+    return 'P' + hashlib.md5(os.path.normcase(os.path.abspath(path)).encode('utf-8')).hexdigest()[:12]
+
+
+def scan_audio(root, with_tags=True, limit=80000):
+    """递归扫描音频文件；with_tags=True 时顺带读标签（只读文件头，不解析音频）"""
+    root = os.path.abspath(root)
+    raw = []
+    stack = [root]
+    while stack:
+        d = stack.pop()
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        if e.name.lower() not in SKIP_DIRS and not e.name.startswith('.'):
+                            stack.append(e.path)
+                    elif os.path.splitext(e.name)[1].lower() in AUDIO_EXTS:
+                        st = e.stat()
+                        raw.append((e.path, e.name, st.st_size))
+                        if len(raw) >= limit:
+                            stack = []
+                            break
+                except OSError:
+                    continue
+    files = []
+    for full, name, size in raw:
+        rel = os.path.relpath(full, root).replace('\\', '/')
+        item = {
+            'rel': rel, 'name': name, 'dir': os.path.dirname(rel),
+            'size': size, 'ext': os.path.splitext(name)[1][1:].lower(),
+        }
+        if with_tags:
+            t = read_tags(full)
+            if t:
+                item['tag'] = t
+        files.append(item)
+    files.sort(key=lambda f: (natural_key(f['dir']), natural_key(f.get('tag', {}).get('title') or f['name'])))
+    return files, len(raw) >= limit
+
+
+# ---------------------------------------------------------------- 标签读取
+# 只读文件头 / 尾部若干 KB，不解析音频数据。失败一律返回 {}，不影响扫描。
+def _readb(path, n, off=0):
+    with open(path, 'rb') as f:
+        if off:
+            f.seek(off)
+        return f.read(n)
+
+
+def _syncsafe(b):
+    return ((b[0] & 0x7f) << 21) | ((b[1] & 0x7f) << 14) | ((b[2] & 0x7f) << 7) | (b[3] & 0x7f)
+
+
+def _vorbis(body):
+    d = {}
+    try:
+        vl = int.from_bytes(body[:4], 'little')
+        q = 4 + vl
+        n = int.from_bytes(body[q:q + 4], 'little')
+        q += 4
+        for _ in range(min(n, 300)):
+            l = int.from_bytes(body[q:q + 4], 'little')
+            q += 4
+            if l <= 0 or q + l > len(body):
+                break
+            s = body[q:q + l].decode('utf-8', 'replace')
+            q += l
+            k, _, v = s.partition('=')
+            d[k.upper()] = v
+    except Exception:
+        pass
+    return d
+
+
+def _norm(v, out=None):
+    u = {str(k).upper(): (val or '') for k, val in (v or {}).items()}
+    out = out or {}
+    return {
+        'title': (u.get('TITLE') or out.get('title') or '').strip(),
+        'artist': (u.get('ARTIST') or u.get('ALBUMARTIST') or out.get('artist') or '').strip(),
+        'album': (u.get('ALBUM') or out.get('album') or '').strip(),
+        'track': (u.get('TRACKNUMBER') or u.get('TRACK') or out.get('track') or '').strip(),
+    }
+
+
+def _id3_text(b):
+    if not b:
+        return ''
+    enc, p = b[0], b[1:]
+    try:
+        if enc == 0:
+            s = p.decode('latin-1', 'replace')
+        elif enc == 1:
+            try:
+                s = p.decode('utf-16')
+            except UnicodeError:
+                s = p.decode('utf-16-le', 'replace')
+        elif enc == 2:
+            s = p.decode('utf-16-be', 'replace')
+        else:
+            s = p.decode('utf-8', 'replace')
+    except Exception:
+        s = ''
+    return s.strip('\x00 \t\r\n')
+
+
+_ID3MAP = {b'TIT2': 'title', b'TPE1': 'artist', b'TALB': 'album', b'TRCK': 'track',
+           b'TT2': 'title', b'TP1': 'artist', b'TAL': 'album', b'TRK': 'track'}
+
+
+def _parse_id3(buf, v2_ver=None):
+    """解析 ID3v2 缓冲（buf 从 'ID3' 开始）"""
+    if buf[:3] != b'ID3' or len(buf) < 10:
+        return {}
+    ver = v2_ver or buf[3]
+    size = _syncsafe(buf[6:10])
+    body = buf[10:10 + size]
+    hdr = 6 if ver == 2 else 10
+    out, q = {}, 0
+    while q + hdr <= len(body):
+        fid = body[q:q + 3] if ver == 2 else body[q:q + 4]
+        if not fid or fid[0] == 0:
+            break
+        if ver == 2:
+            flen = int.from_bytes(body[q + 3:q + 6], 'big')
+        else:
+            flen = _syncsafe(body[q + 4:q + 8]) if ver == 4 else int.from_bytes(body[q + 4:q + 8], 'big')
+        key = _ID3MAP.get(fid)
+        if flen <= 0 or q + hdr + flen > len(body):
+            break
+        if key:
+            out[key] = _id3_text(body[q + hdr:q + hdr + flen])
+        q += hdr + flen
+    return _norm(out)
+
+
+def _tags_flac(path):
+    """一次读 16KB 头解析；注释块更大时才补读，减少 SD 卡随机读次数"""
+    with open(path, 'rb') as f:
+        buf = f.read(16384)
+        if buf[:4] != b'fLaC':
+            return {}
+        pos, out = 4, {}
+        for _ in range(64):
+            if pos + 4 > len(buf):
+                f.seek(pos)
+                more = f.read(262144)
+                buf = buf[:pos] + more
+                if pos + 4 > len(buf):
+                    break
+            last, typ = buf[pos] & 0x80, buf[pos] & 0x7f
+            ln = int.from_bytes(buf[pos + 1:pos + 4], 'big')
+            if typ == 0 and ln >= 18:
+                b = buf[pos + 4:pos + 4 + ln]
+                if len(b) >= 18:
+                    sr = int.from_bytes(b[10:13], 'big') >> 4
+                    total = ((b[13] & 0x0f) << 32) | int.from_bytes(b[14:18], 'big')
+                    if sr and total:
+                        out['dur'] = round(total / sr)
+                if last:
+                    break
+                pos += 4 + ln
+                continue
+            if typ == 4:
+                if pos + 4 + ln <= len(buf):
+                    body = buf[pos + 4:pos + 4 + ln]
+                else:
+                    f.seek(pos + 4)
+                    body = f.read(ln)
+                r = _norm(_vorbis(body), out)
+                if 'dur' in out:
+                    r['dur'] = out['dur']
+                return r
+            pos += 4 + ln
+            if last:
+                break
+        return out
+
+
+def _tags_mp3(path):
+    head = _readb(path, 512 * 1024)
+    out = _parse_id3(head)
+    if not out.get('title'):
+        try:
+            sz = os.path.getsize(path)
+            if sz > 128:
+                tail = _readb(path, 128, sz - 128)
+                if tail[:3] == b'TAG':
+                    v1 = {
+                        'title': tail[3:33].split(b'\x00')[0].decode('latin-1', 'replace').strip(),
+                        'artist': tail[33:63].split(b'\x00')[0].decode('latin-1', 'replace').strip(),
+                        'album': tail[63:93].split(b'\x00')[0].decode('latin-1', 'replace').strip(),
+                    }
+                    out = _norm({k.upper(): v for k, v in v1.items() if v}, out)
+        except Exception:
+            pass
+    return out
+
+
+def _tags_dsf(path):
+    with open(path, 'rb') as f:
+        h = f.read(28)
+        if h[:4] != b'DSD ':
+            return {}
+        ptr = int.from_bytes(h[20:28], 'little')
+        if not ptr:
+            return {}
+        f.seek(ptr)
+        return _parse_id3(f.read(256 * 1024))
+
+
+def _tags_dff(path):
+    """DSDIFF：ID3 块通常在文件尾部"""
+    sz = os.path.getsize(path)
+    n = min(512 * 1024, sz)
+    tail = _readb(path, n, sz - n)
+    i = tail.rfind(b'ID3')
+    while i >= 0:
+        buf = tail[i:]
+        if len(buf) > 10 and buf[3] in (2, 3, 4) and buf[4] == 0:
+            t = _parse_id3(buf)
+            if t.get('title'):
+                return t
+        i = tail.rfind(b'ID3', 0, i)
+    return {}
+
+
+def _tags_ogg(path):
+    b = _readb(path, 192 * 1024)
+    i = b.find(b'\x03vorbis')
+    if i < 0:
+        return {}
+    return _norm(_vorbis(b[i + 7:i + 7 + 120000]))
+
+
+def _tags_ape(path):
+    sz = os.path.getsize(path)
+    n = min(256 * 1024, sz)
+    b = _readb(path, n, sz - n)
+    i = b.rfind(b'APETAGEX')
+    if i < 0 or i + 32 > len(b):
+        return {}
+    items = int.from_bytes(b[i + 12:i + 16], 'little')
+    q, d = i + 32, {}
+    for _ in range(min(items, 200)):
+        if q + 8 > len(b):
+            break
+        vl = int.from_bytes(b[q:q + 4], 'little')
+        q += 8
+        z = b.find(b'\x00', q, q + 255)
+        if z < 0:
+            break
+        k = b[q:z].decode('utf-8', 'replace').upper()
+        q = z + 1
+        d[k] = b[q:q + vl].decode('utf-8', 'replace')
+        q += vl
+    return _norm(d)
+
+
+def _tags_mp4(path):
+    with open(path, 'rb') as f:
+        pos = 0
+        for _ in range(12):
+            f.seek(pos)
+            h = f.read(8)
+            if len(h) < 8:
+                break
+            size = int.from_bytes(h[:4], 'big')
+            typ = h[4:8]
+            if size < 8:
+                break
+            if typ == b'moov':
+                moov = f.read(min(size - 8, 64 * 1024 * 1024))
+                out = {}
+                for key, tag in (('title', b'\xa9nam'), ('artist', b'\xa9ART'), ('album', b'\xa9alb')):
+                    i = moov.find(tag)
+                    if i < 0:
+                        continue
+                    p = moov.find(b'data', i, i + 512)
+                    if p < 0:
+                        continue
+                    sz = int.from_bytes(moov[p - 4:p], 'big')
+                    pl = moov[p + 12:p - 4 + sz]
+                    out[key] = (pl[2:].decode('utf-16', 'ignore') if pl[:2] == b'\xfe\xff'
+                                else pl.decode('utf-8', 'ignore')).strip('\x00')
+                return _norm({k.upper(): v for k, v in out.items()})
+            pos += size
+    return {}
+
+
+def read_tags(path, strict=False):
+    """strict=True 时把 OSError（文件损坏/读不到）抛出去，便于统计坏文件"""
+    ext = os.path.splitext(path)[1].lower()
+    try:
+        if ext == '.flac':
+            return _tags_flac(path)
+        if ext in ('.mp3', '.wav', '.aif', '.aiff'):
+            return _tags_mp3(path)
+        if ext in ('.m4a', '.mp4', '.m4b', '.alac'):
+            return _tags_mp4(path)
+        if ext in ('.ogg', '.opus'):
+            return _tags_ogg(path)
+        if ext == '.dsf':
+            return _tags_dsf(path)
+        if ext == '.dff':
+            return _tags_dff(path)
+        if ext in ('.ape', '.wv', '.mka'):
+            return _tags_ape(path)
+    except OSError:
+        if strict:
+            raise
+    except Exception:
+        pass
+    return {}
+
+
+
+def root_rel(root):
+    d, rest = os.path.splitdrive(os.path.abspath(root))
+    return rest.strip('\\/').replace('\\', '/')
+
+
+def cache_file(root):
+    vid = volume_id(root)
+    rel = root_rel(root)
+    key = vid if not rel else vid + '_' + hashlib.md5(os.path.normcase(rel).encode('utf-8')).hexdigest()[:8]
+    return os.path.join(CACHE_DIR, key + '.json')
+
+
+def load_cache(root):
+    p = cache_file(root)
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p, encoding='utf-8') as f:
+            j = json.load(f)
+        if not isinstance(j.get('files'), list):
+            return None
+        j['root'] = os.path.abspath(root)   # 盘符可能变了，以当前为准
+        return j
+    except Exception:
+        return None
+
+
+def save_cache(root, files, bad=0):
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        p = cache_file(root)
+        tmp = p + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump({'root': os.path.abspath(root), 'vol': volume_id(root),
+                       'ts': int(time.time()), 'bad': bad, 'files': files},
+                      f, ensure_ascii=False)
+        os.replace(tmp, p)
+        return p
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- 后台扫描任务
+def _job_new(kind, root, sub):
+    jid = '%d' % int(time.time() * 1000 % 100000000)
+    job = {'id': jid, 'kind': kind, 'root': root, 'sub': sub,
+           'phase': 'enum', 'found': 0, 'done': 0, 'total': 0, 'bad': 0,
+           'current': '', 't0': time.time(), 't1': None, 'error': None,
+           'cancel': False, 'files': [], 'added': 0}
+    with JOBS_LOCK:
+        JOBS[jid] = job
+        for k in list(JOBS)[:-8]:
+            JOBS.pop(k, None)
+    return job
+
+
+def _tag_task(full):
+    try:
+        return read_tags(full, strict=True), True
+    except OSError:
+        return {}, False
+    except Exception:
+        return {}, True
+
+
+def _strip(entries):
+    out = []
+    for it in entries:
+        e = {k: v for k, v in it.items() if k != '_full'}
+        out.append(e)
+    return out
+
+
+def _sort_files(entries):
+    entries.sort(key=lambda f: (natural_key(f['dir']),
+                                natural_key((f.get('tag') or {}).get('title') or f['name'])))
+
+
+def _merge_save(root, sub, entries, bad):
+    if sub:
+        old = load_cache(root) or {'files': []}
+        pref = sub.replace('\\', '/').strip('/') + '/'
+        keep = [f for f in old['files'] if not f['rel'].startswith(pref)]
+        merged = keep + entries
+        _sort_files(merged)
+        save_cache(root, merged, bad=bad)
+        return len(entries) - len([f for f in old['files'] if f['rel'].startswith(pref)])
+    save_cache(root, entries, bad=bad)
+    return len(entries)
+
+
+def _scan_worker(job, workers=8, with_tags=True):
+    """两阶段：先把文件名扫出来（秒级，UI 立刻可用），标签再在后台补"""
+    root, sub = job['root'], job['sub']
+    base = os.path.join(root, sub.replace('/', os.sep)) if sub else root
+    try:
+        entries = []
+        stack = [base]
+        while stack:
+            if job['cancel']:
+                job['phase'] = 'cancelled'
+                return
+            d = stack.pop()
+            try:
+                it = os.scandir(d)
+            except OSError:
+                continue
+            with it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            if e.name.lower() not in SKIP_DIRS and not e.name.startswith('.'):
+                                stack.append(e.path)
+                        elif os.path.splitext(e.name)[1].lower() in AUDIO_EXTS:
+                            st = e.stat()
+                            rel = os.path.relpath(e.path, root).replace('\\', '/')
+                            entries.append({
+                                'rel': rel, 'name': e.name,
+                                'dir': os.path.dirname(rel), 'size': st.st_size,
+                                'ext': os.path.splitext(e.name)[1][1:].lower(),
+                                '_full': e.path})
+                            job['found'] = len(entries)
+                            if len(entries) % 40 == 0:
+                                job['current'] = rel
+                    except OSError:
+                        continue
+        for it in entries:
+            if it['size'] == 0:          # 0 字节 = 目录项在、内容没了（中断拷贝残留）
+                it['bad'] = 1
+                it['empty'] = 1
+        job['bad'] += sum(1 for it in entries if it.get('bad'))
+        _sort_files(entries)
+        job['files'] = entries
+        job['phase'] = 'tags'
+        job['total'] = len(entries)
+        job['enumerated'] = True
+        # 先把「只有文件名」的索引落盘，UI 马上就能用
+        _merge_save(root, sub, _strip(entries), job['bad'])
+        if not with_tags or not entries:
+            job['done'] = job['total']
+            job['added'] = _merge_save(root, sub, _strip(entries), job['bad'])
+            job['phase'] = 'done'
+            return
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futs = [ex.submit(_tag_task, it['_full']) for it in entries]
+            for fut, it in zip(futs, entries):
+                try:
+                    tags, ok = fut.result()
+                except Exception:
+                    tags, ok = {}, True
+                if tags:
+                    it['tag'] = tags
+                if not ok and not it.get('bad'):
+                    it['bad'] = 1
+                    job['bad'] += 1
+                job['done'] += 1
+                job['current'] = it['rel']
+                if job['done'] % 200 == 0:
+                    _merge_save(root, sub, _strip(entries), job['bad'])
+                if job['cancel']:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    job['added'] = _merge_save(root, sub, _strip(entries), job['bad'])
+                    job['phase'] = 'cancelled'
+                    return
+        job['added'] = _merge_save(root, sub, _strip(entries), job['bad'])
+        job['phase'] = 'done'
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        job['error'] = '%s: %s' % (type(e).__name__, e)
+        job['phase'] = 'error'
+    finally:
+        job['t1'] = time.time()
+
+
+def find_m3u(root, limit=4000):
+    root = os.path.abspath(root)
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
+        dirnames[:] = [d for d in dirnames
+                       if d.lower() not in SKIP_DIRS and not d.startswith('.')]
+        for fn in filenames:
+            if os.path.splitext(fn)[1].lower() in ('.m3u', '.m3u8'):
+                full = os.path.join(dirpath, fn)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                found.append({
+                    'path': full,
+                    'rel': os.path.relpath(full, root).replace('\\', '/'),
+                    'name': fn, 'size': st.st_size, 'mtime': int(st.st_mtime),
+                })
+                if len(found) >= limit:
+                    return found
+    found.sort(key=lambda f: f['rel'].lower())
+    return found
+
+
+def norm_sep(path, sep):
+    p = path.replace('/', '\\')
+    return p if sep == '\\' else p.replace('\\', '/')
+
+
+def build_lines(rels, root, out_dir, mode, prefix, sep, header, extinf_map=None):
+    lines, warns = [], []
+    if header == 'extm3u':
+        lines.append('#EXTM3U')
+    for rel in rels:
+        full = os.path.join(root, rel.replace('/', os.sep))
+        name = os.path.basename(rel)
+        if mode == 'device':
+            p = prefix.rstrip('\\/') + sep + rel.replace('/', sep)
+        elif mode == 'relative':
+            p = os.path.relpath(full, out_dir)
+            if p.startswith('..'):
+                warns.append('「%s」不在播放列表所在目录内，相对路径会带 ..\\，若播放器不支持请改用设备路径' % name)
+            p = norm_sep(p, sep)
+        else:
+            p = norm_sep(full, sep)
+        if header == 'extinf':
+            dur = (extinf_map or {}).get(rel, -1)
+            lines.append('#EXTINF:%s,%s' % (dur, os.path.splitext(name)[0]))
+        lines.append(p)
+    return lines, warns
+
+
+def write_text(path, lines, encoding, crlf=True):
+    data = ('\r\n' if crlf else '\n').join(lines) + ('\r\n' if crlf else '\n')
+    with open(path, 'w', encoding=encoding, newline='') as f:
+        f.write(data)
+    return len(data.encode(encoding))
+
+
+def read_any(path):
+    """读取 m3u 文本，自动识别编码，返回 (行列表, 编码)"""
+    raw = open(path, 'rb').read()
+    for enc in ('utf-8-sig', 'utf-8', 'gb18030', 'cp932'):
+        try:
+            return raw.decode(enc).splitlines(), ('utf-8' if enc == 'utf-8-sig' else enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode('utf-8', 'replace').splitlines(), 'utf-8'
+
+
+def rewrite_one(path, card_root, mode, prefix, sep, encoding, backup=True):
+    lines, src_enc = read_any(path)
+    m3u_dir = os.path.dirname(os.path.abspath(path))
+    out, changed = [], 0
+    for raw in lines:
+        s = raw.rstrip('\r\n')
+        if not s.strip() or s.lstrip().startswith('#'):
+            out.append(s)
+            continue
+        m = DRIVE_RE.match(s)
+        if m:
+            tail = s[m.end():]
+        elif s.startswith('\\\\'):
+            out.append(s)          # UNC 路径不动
+            continue
+        else:
+            tail = s.lstrip('\\/')  # 本来就是相对路径
+        tail = tail.replace('\\', '/')
+        if mode == 'device':
+            new = prefix.rstrip('\\/') + sep + tail.replace('/', sep)
+        elif mode == 'local':
+            drive = os.path.splitdrive(os.path.abspath(card_root))[0]
+            new = drive + sep + tail.replace('/', sep)
+        else:  # relative
+            full = os.path.join(card_root, tail.replace('/', os.sep))
+            new = norm_sep(os.path.relpath(full, m3u_dir), sep)
+        if new != s:
+            changed += 1
+        out.append(new)
+    result = {
+        'path': path, 'changed': changed, 'total': len([x for x in out if x.strip() and not x.lstrip().startswith('#')]),
+        'src_encoding': src_enc, 'before': lines[:6], 'after': out[:6],
+    }
+    if changed:
+        if backup:
+            bak = path + '.bak'
+            if not os.path.exists(bak):
+                open(bak, 'wb').write(open(path, 'rb').read())
+            result['backup'] = bak
+        write_text(path, out, encoding)
+        result['written'] = True
+    else:
+        result['written'] = False
+    return result
+
+
+def pick_folder(initial=''):
+    """调用系统原生「选择文件夹」对话框（PowerShell + WinForms）"""
+    ps = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        "$d=New-Object System.Windows.Forms.FolderBrowserDialog;"
+        "$d.Description='选择目录';"
+        "$d.ShowNewFolderButton=$true;"
+        + ("$d.SelectedPath='%s';" % initial.replace("'", "''") if initial else '')
+        + "if($d.ShowDialog() -eq 'OK'){[Console]::Write($d.SelectedPath)}"
+    )
+    try:
+        p = subprocess.run(
+            ['powershell', '-NoProfile', '-NonInteractive', '-STA', '-Command', ps],
+            capture_output=True, timeout=180,
+            creationflags=0x08000000)  # CREATE_NO_WINDOW
+        out = p.stdout.decode('utf-8', 'replace').strip()
+        return out if out and os.path.isdir(out) else ''
+    except Exception:
+        return ''
+
+
+# ---------------------------------------------------------------- HTTP 服务
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'M3UTool/1.0'
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body, ctype='application/json; charset=utf-8'):
+        if isinstance(body, str):
+            body = body.encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False))
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path in ('/', '/index.html'):
+            self._send(200, HTML.replace('__VER__', APP_VERSION), 'text/html; charset=utf-8')
+        elif path == '/api/drives':
+            self._json({'drives': list_drives()})
+        else:
+            self._send(404, 'not found', 'text/plain; charset=utf-8')
+
+    def do_POST(self):
+        try:
+            length = int(self.headers.get('Content-Length') or 0)
+            data = json.loads(self.rfile.read(length).decode('utf-8') or '{}')
+            self._json(self.route(urlparse(self.path).path, data))
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self._json({'error': '%s: %s' % (type(e).__name__, e)}, 500)
+
+    # -- 业务路由
+    def route(self, path, d):
+        if path == '/api/scan':
+            root = d.get('root') or ''
+            if not os.path.isdir(root):
+                return {'error': '目录不存在：%s' % root}
+            c = load_cache(root)
+            if not c:
+                return {'cached': False, 'count': 0, 'files': []}
+            files = c['files']
+            return {'root': os.path.abspath(root), 'files': files, 'count': len(files),
+                    'cached': True, 'ts': c.get('ts'), 'vol': c.get('vol', ''),
+                    'tagged': sum(1 for f in files if f.get('tag')),
+                    'bad': c.get('bad', 0)}
+
+        if path == '/api/scan_start':
+            root = d.get('root') or ''
+            if not os.path.isdir(root):
+                return {'error': '目录不存在：%s' % root}
+            sub = (d.get('sub') or '').replace('\\', '/').strip('/')
+            job = _job_new('scan', os.path.abspath(root), sub)
+            threading.Thread(
+                target=_scan_worker,
+                args=(job, int(d.get('workers') or TAG_WORKERS), bool(d.get('tags', True))),
+                daemon=True).start()
+            return {'job': job['id']}
+
+        if path == '/api/scan_status':
+            job = JOBS.get(d.get('id') or '')
+            if not job:
+                return {'error': '任务不存在或已结束'}
+            return {'id': job['id'], 'phase': job['phase'], 'found': job['found'],
+                    'done': job['done'], 'total': job['total'], 'bad': job['bad'],
+                    'current': job['current'],
+                    'elapsed': round((job['t1'] or time.time()) - job['t0'], 1),
+                    'count': len(job['files']), 'added': job['added'],
+                    'error': job['error']}
+
+        if path == '/api/scan_cancel':
+            job = JOBS.get(d.get('id') or '')
+            if job:
+                job['cancel'] = True
+            return {'ok': True}
+
+        if path == '/api/cache_clear':
+            root = d.get('root') or ''
+            p = cache_file(root)
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+                return {'ok': True}
+            except Exception as e:
+                return {'error': str(e)}
+
+        if path == '/api/find_m3u':
+            root = d.get('root') or ''
+            if not os.path.isdir(root):
+                return {'error': '目录不存在：%s' % root}
+            items = find_m3u(root)
+            return {'items': items, 'count': len(items)}
+
+        if path == '/api/save':
+            root = os.path.abspath(d.get('root') or '')
+            rels = d.get('rels') or []
+            d['sep'] = (d.get('sep') or '\\')[0]
+            if not os.path.isdir(root) or not rels:
+                return {'error': '缺少卡根目录或歌曲列表'}
+            out_dir = d.get('out_dir') or ''
+            out_dir = os.path.normpath(out_dir if out_dir else root)
+            if not os.path.isabs(out_dir):
+                out_dir = os.path.join(root, out_dir)
+            os.makedirs(out_dir, exist_ok=True)
+            name = (d.get('name') or 'Playlist1').strip()
+            ext = d.get('ext') or '.m3u'
+            if not name.lower().endswith(('.m3u', '.m3u8')):
+                name += ext
+            target = os.path.join(out_dir, name)
+            lines, warns = build_lines(
+                rels, root, out_dir, d.get('mode', 'device'), d.get('prefix', 'A:'),
+                d.get('sep', '\\'), d.get('header', 'none'))
+            if d.get('dry_run'):
+                return {'lines': lines[:400], 'warns': warns, 'target': target,
+                        'count': len(rels)}
+            size = write_text(target, lines, d.get('encoding', 'utf-8'),
+                              bool(d.get('crlf', True)))
+            return {'ok': True, 'path': target, 'count': len(rels),
+                    'bytes': size, 'warns': warns, 'preview': lines[:6]}
+
+        if path == '/api/rewrite':
+            paths = d.get('paths') or []
+            card_root = d.get('card_root') or ''
+            dry = bool(d.get('dry_run'))
+            results = []
+            for p in paths:
+                if not os.path.isfile(p):
+                    results.append({'path': p, 'error': '文件不存在'})
+                    continue
+                if dry:
+                    lines, enc = read_any(p)
+                    tmp = rewrite_one_preview(p, lines, card_root,
+                                              d.get('mode', 'device'), d.get('prefix', 'A:'),
+                                              d.get('sep', '\\'))
+                    results.append(tmp)
+                else:
+                    results.append(rewrite_one(
+                        p, card_root, d.get('mode', 'device'), d.get('prefix', 'A:'),
+                        d.get('sep', '\\'), d.get('encoding', 'utf-8'),
+                        bool(d.get('backup', True))))
+            return {'results': results}
+
+        if path == '/api/pick_folder':
+            return {'path': pick_folder(d.get('initial') or '')}
+
+        if path == '/api/reveal':
+            p = d.get('path') or ''
+            try:
+                if os.path.exists(p):
+                    subprocess.Popen(['explorer', '/select,', os.path.normpath(p)])
+                    return {'ok': True}
+            except Exception as e:
+                return {'error': str(e)}
+            return {'error': '不存在'}
+
+        return {'error': 'unknown api'}
+
+
+def rewrite_one_preview(path, lines, card_root, mode, prefix, sep):
+    m3u_dir = os.path.dirname(os.path.abspath(path))
+    out, changed = [], 0
+    for raw in lines:
+        s = raw.rstrip('\r\n')
+        if not s.strip() or s.lstrip().startswith('#'):
+            out.append(s)
+            continue
+        m = DRIVE_RE.match(s)
+        tail = s[m.end():] if m else s.lstrip('\\/')
+        if s.startswith('\\\\'):
+            out.append(s)
+            continue
+        tail = tail.replace('\\', '/')
+        if mode == 'device':
+            new = prefix.rstrip('\\/') + sep + tail.replace('/', sep)
+        elif mode == 'local':
+            drive = os.path.splitdrive(os.path.abspath(card_root))[0] if card_root else ''
+            new = (drive or '?') + sep + tail.replace('/', sep)
+        else:
+            full = os.path.join(card_root, tail.replace('/', os.sep))
+            new = norm_sep(os.path.relpath(full, m3u_dir), sep)
+        changed += int(new != s)
+        out.append(new)
+    return {'path': path, 'changed': changed,
+            'total': len([x for x in out if x.strip() and not x.lstrip().startswith('#')]),
+            'before': lines[:6], 'after': out[:6], 'dry': True}
+
+
+HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>HiFi 播放列表工具</title>
+<style>
+:root{
+  --bg:#12141a; --panel:#191c24; --panel2:#1f232d; --line:#2b3040;
+  --fg:#e6e9f0; --dim:#8b93a7; --acc:#4c8dff; --acc2:#3ad29f; --warn:#ffb020; --danger:#ff5d5d;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:13px/1.5 "Microsoft YaHei UI","Segoe UI",system-ui,sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+header{padding:10px 14px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--panel)}
+h1{font-size:15px;margin:0 10px 0 0;font-weight:600;letter-spacing:.5px}
+h1 span{color:var(--acc)}
+.tabs{display:flex;gap:2px;padding:0 14px;background:var(--panel);border-bottom:1px solid var(--line)}
+.prog{height:24px;position:relative;background:#0f1218;border-bottom:1px solid var(--line);overflow:hidden;flex:none}
+.progfill{position:absolute;left:0;top:0;bottom:0;width:0;background:linear-gradient(90deg,#274a78,#4c8dff);transition:width .35s ease}
+#progtxt{position:relative;display:block;padding:0 12px;font-size:11px;line-height:24px;color:#dfe8ff;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 1px 2px #0008}
+.badmark{color:#ff6b6b;font-size:10px;border:1px solid #ff6b6b55;border-radius:3px;padding:0 3px;margin-left:4px;flex:none}
+.tab{padding:8px 16px;cursor:pointer;color:var(--dim);border-bottom:2px solid transparent;font-size:13px}
+.tab.on{color:var(--fg);border-bottom-color:var(--acc)}
+.wrap{flex:1;display:flex;min-height:0}
+.page{flex:1;display:none;flex-direction:column;min-height:0}
+.page.on{display:flex}
+.split{flex:1;display:flex;min-height:0}
+.col{display:flex;flex-direction:column;min-width:0;min-height:0}
+.col.left{flex:1.15;border-right:1px solid var(--line)}
+.col.right{flex:1;background:var(--panel)}
+.bar{padding:8px 10px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;border-bottom:1px solid var(--line)}
+input,select,button{font-family:inherit;font-size:12px;color:var(--fg);background:var(--panel2);
+  border:1px solid var(--line);border-radius:5px;padding:5px 8px;outline:none}
+input:focus,select:focus{border-color:var(--acc)}
+input[type=text]{min-width:0}
+button{cursor:pointer;white-space:nowrap}
+button:hover{border-color:#3d465e;background:#252a36}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+button.pri:hover{background:#5f9bff}
+button.ghost{background:transparent}
+button:disabled{opacity:.4;cursor:not-allowed}
+.list{flex:1;overflow:auto;min-height:0}
+.row{display:flex;gap:8px;align-items:center;padding:4px 10px;cursor:pointer;border-bottom:1px solid #1d2129}
+.row:hover{background:#20252f}
+.row.sel{background:#233050}
+.row input[type=checkbox]{accent-color:var(--acc);margin:0;flex:none}
+.row .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .dr{color:var(--dim);font-size:11px;max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;text-align:right}
+.row .sz{color:#6f7891;font-size:11px;width:56px;text-align:right;flex:none}
+.row .sb{color:var(--dim);font-size:11px;max-width:44%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}
+.dim2{color:#6f7891;font-size:11px}
+.plrow{display:flex;gap:8px;align-items:center;padding:5px 10px;border-bottom:1px solid #1d2129;cursor:grab}
+.plrow:hover{background:#20252f}
+.plrow.drag{opacity:.35}
+.plrow.over{border-top:2px solid var(--acc)}
+.plrow .idx{color:var(--dim);width:26px;font-size:11px;flex:none;text-align:right}
+.plrow .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.plrow .x{opacity:.5;padding:0 4px;background:none;border:none;color:var(--danger);font-size:14px}
+.plrow .x:hover{opacity:1}
+.empty{padding:24px;color:var(--dim);text-align:center;font-size:12px}
+footer{border-top:1px solid var(--line);background:var(--panel);padding:8px 10px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.tag{font-size:11px;color:var(--dim);padding:2px 6px;border:1px solid var(--line);border-radius:4px}
+.badge{font-size:11px;padding:1px 6px;border-radius:10px;background:#233050;color:#9dc0ff}
+pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line);
+  font:11px/1.55 Consolas,"Cascadia Mono",monospace;color:#a9b4cc;height:118px;flex:none;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.toast{position:fixed;right:16px;bottom:16px;background:#22303f;border:1px solid #35526e;
+  color:#dff0ff;padding:9px 14px;border-radius:6px;box-shadow:0 6px 24px #0008;opacity:0;transition:.2s;font-size:12px;max-width:520px}
+.toast.on{opacity:1}
+.cfg{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 10px;border-bottom:1px solid var(--line);background:#151821}
+.cfg label{color:var(--dim);font-size:11px}
+.hint{color:#6f7891;font-size:11px;padding:0 10px 8px}
+.ver{font-size:11px;color:#6f7891;font-weight:400;margin-left:2px}
+.kbd{background:#262b36;padding:0 4px;border-radius:3px;border:1px solid #333a4a;font-size:11px}
+</style></head><body>
+
+<header>
+  <h1>HiFi <span>播放列表工具</span> <span class="ver">v__VER__</span></h1>
+  <span class="tag">卡根目录</span>
+  <select id="drv" style="min-width:250px"></select>
+  <button class="ghost" onclick="refreshDrives()">刷新盘符</button>
+  <button class="ghost" onclick="pick('')">浏览…</button>
+  <button class="pri" id="scanBtn" onclick="loadIndex()">扫描 / 载入</button>
+  <button class="ghost" id="incBtn" onclick="incScan()">增量扫描…</button>
+  <button class="ghost" id="reBtn" onclick="startJob('')">重建全部</button>
+  <button class="ghost" id="stopBtn" onclick="stopJob()" style="display:none;color:#ff9b9b">停止</button>
+  <span id="stat" class="tag">未扫描</span>
+</header>
+<div class="prog" id="prog" style="display:none"><div class="progfill" id="progfill"></div><span id="progtxt"></span></div>
+
+<div class="tabs">
+  <div class="tab on" data-p="p1">① 生成播放列表</div>
+  <div class="tab" data-p="p2">② 修复已有 m3u（改盘符）</div>
+</div>
+
+<div class="wrap">
+  <!-- ================= 页1 ================= -->
+  <div class="page on" id="p1">
+    <div class="split">
+      <div class="col left">
+        <div class="bar">
+          <input id="q" type="text" placeholder="搜索：歌名 / 文件夹（空格分词）" style="flex:1" oninput="renderFiles()">
+          <button onclick="checkAll(true)">全选结果</button>
+          <button onclick="checkAll(false)">取消勾选</button>
+          <label style="color:#8b93a7;font-size:11px;display:flex;align-items:center;gap:4px">
+            <input type="checkbox" id="onlybad" style="accent-color:#ff6b6b" onchange="renderFiles()">只看损坏</label>
+        </div>
+        <div class="bar" style="border-top:1px solid var(--line)">
+          <span id="fcnt" class="tag">0 个文件</span>
+          <button class="ghost" onclick="sortFiles('name')">按文件名</button>
+          <button class="ghost" onclick="sortFiles('dir')">按文件夹</button>
+          <button class="ghost" onclick="sortFiles('size')">按大小</button>
+          <span style="flex:1"></span>
+          <button class="pri" onclick="addChecked()">加入列表 →</button>
+        </div>
+        <div class="list" id="files"><div class="empty">先选择卡根目录，点「扫描歌曲」<br>（插上卡后选对应的盘符即可，A 盘是播放器内部的叫法）</div></div>
+      </div>
+      <div class="col right">
+        <div class="bar">
+          <b>播放列表</b> <span id="pcnt" class="badge">0 首</span>
+          <span style="flex:1"></span>
+          <button class="ghost" onclick="moveSel(-1)">↑</button>
+          <button class="ghost" onclick="moveSel(1)">↓</button>
+          <button class="ghost" onclick="sortPl()">按名排序</button>
+          <button class="ghost" onclick="clearPl()">清空</button>
+        </div>
+        <div class="list" id="pl"><div class="empty">左边勾歌 → 「加入列表」<br>列表内可拖动排序</div></div>
+      </div>
+    </div>
+
+    <div class="cfg">
+      <label>保存到</label>
+      <select id="outmode" style="min-width:150px">
+        <option value="Playlist">Playlist 文件夹（默认）</option>
+        <option value="">卡根目录</option>
+        <option value="__custom">自定义…</option>
+      </select>
+      <input id="outdir" type="text" style="width:168px;display:none" placeholder="相对卡根目录，如 Playlist">
+      <button class="ghost" id="outpick" style="display:none" onclick="pick('outdir')">…</button>
+      <label>文件名</label>
+      <input id="fname" type="text" value="Playlist1" style="width:130px">
+      <label>路径写法</label>
+      <select id="mode">
+        <option value="device">设备路径 A:\（推荐，和现在一样）</option>
+        <option value="relative">相对路径（不含盘符）</option>
+        <option value="local">本机绝对路径（当前盘符）</option>
+      </select>
+      <label>前缀</label>
+      <input id="prefix" type="text" value="A:" style="width:52px">
+      <label>分隔符</label>
+      <select id="sep"><option value="\">\ 反斜杠</option><option value="/">/ 斜杠</option></select>
+      <label>编码</label>
+      <select id="enc">
+        <option value="utf-8">UTF-8（与原文件一致）</option>
+        <option value="utf-8-sig">UTF-8 带 BOM</option>
+        <option value="gb18030">GB18030 / GBK</option>
+      </select>
+      <label>头部</label>
+      <select id="header"><option value="none">无（裸路径）</option><option value="extm3u">#EXTM3U</option><option value="extinf">#EXTM3U + #EXTINF</option></select>
+      <label>并发</label>
+      <select id="workers"><option>4</option><option selected>8</option><option>12</option><option>16</option></select>
+      <span style="flex:1"></span>
+      <button onclick="preview()">预览</button>
+      <button class="pri" onclick="save()">保存 m3u</button>
+    </div>
+    <pre id="pv">预览区：生成后的前若干行会显示在这里。</pre>
+  </div>
+
+  <!-- ================= 页2 ================= -->
+  <div class="page" id="p2">
+    <div class="bar">
+      <span class="tag">卡根目录</span>
+      <select id="drv2" style="min-width:230px"></select>
+      <button class="ghost" onclick="syncDrv2()">同步上面的选择</button>
+      <button class="pri" onclick="findM3U()">扫描卡上的 m3u</button>
+      <span id="mstat" class="tag">未扫描</span>
+      <span style="flex:1"></span>
+      <button class="ghost" onclick="checkM(true)">全选</button>
+      <button class="ghost" onclick="checkM(false)">取消</button>
+    </div>
+    <div class="list" id="mlist"><div class="empty">扫描后勾选要修的播放列表，多选可批量处理</div></div>
+    <div class="cfg">
+      <label>改成</label>
+      <select id="rmode">
+        <option value="device">设备路径（A:\ 开头）</option>
+        <option value="local">当前盘符（在本机播放用）</option>
+        <option value="relative">相对路径（不含盘符）</option>
+      </select>
+      <label>前缀</label>
+      <input id="rprefix" type="text" value="A:" style="width:52px">
+      <label>分隔符</label>
+      <select id="rsep"><option value="\">\</option><option value="/">/</option></select>
+      <label>编码</label>
+      <select id="renc">
+        <option value="utf-8">UTF-8</option>
+        <option value="utf-8-sig">UTF-8 BOM</option>
+        <option value="gb18030">GB18030</option>
+      </select>
+      <label><input type="checkbox" id="bak" checked style="accent-color:#4c8dff"> 备份为 .bak</label>
+      <span style="flex:1"></span>
+      <button onclick="rewrite(true)">预览改动</button>
+      <button class="pri" onclick="rewrite(false)">执行</button>
+    </div>
+    <pre id="rpv">预览区：勾选文件后点「预览改动」，会显示改写前后的前几行。</pre>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+let files = [], chosen = new Set(), pl = [], drives = [], m3us = [], mChosen = new Set();
+let plCursor = -1;
+
+function toast(msg, ms=3200){ const t=$('#toast'); t.textContent=msg; t.classList.add('on');
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('on'), ms); }
+const fmtSize = b => b>1048576 ? (b/1048576).toFixed(1)+'M' : (b>1024 ? Math.round(b/1024)+'K' : b+'B');
+window.onerror = (m,s,l,c,e) => toast('脚本错误：'+m+'（行 '+l+'）', 8000);
+window.onunhandledrejection = e => toast('请求失败：'+(e.reason && e.reason.message || e.reason), 8000);
+
+async function api(path, body){
+  const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify(body||{})});
+  return await r.json();
+}
+
+/* ---------- 盘符 ---------- */
+async function refreshDrives(){
+  const j = await api('/api/drives');
+  drives = j.drives || [];
+  const opts = drives.map(d =>
+    `<option value="${d.root}">${d.letter}  ${d.type}${d.label?' · '+d.label:''}${d.total_gb?'  ['+d.free_gb+'/'+d.total_gb+'G]':''}</option>`).join('');
+  $('#drv').innerHTML = opts + `<option value="">— 手动输入 —</option>`;
+  $('#drv2').innerHTML = opts;
+  const prev = localStorage.getItem('m3u_root') || '';
+  const has = v => [...$('#drv').options].some(o => o.value === v);
+  let sel = '';
+  if (prev && has(prev)) sel = prev;
+  else {
+    const rem = drives.find(d => d.type.includes('可移动') && d.total_gb > 0)
+             || drives.find(d => d.type.includes('可移动')) || drives[0];
+    if (rem) sel = rem.root;
+  }
+  if (sel) { $('#drv').value = sel; $('#drv').removeAttribute('data-custom'); }
+  syncDrv2();
+}
+function syncDrv2(){
+  const v = $('#drv').value;
+  if (v && ![...$('#drv2').options].some(o => o.value === v))
+    $('#drv2').innerHTML += `<option value="${v}">${v}</option>`;
+  $('#drv2').value = v;
+}
+function setRoot(v){
+  if (!v) return;
+  if (![...$('#drv').options].some(o => o.value === v))
+    $('#drv').innerHTML += `<option value="${v}">${v}</option>`;
+  $('#drv').value = v; localStorage.setItem('m3u_root', v); syncDrv2();
+}
+$('#drv').addEventListener('change', () => {
+  const v = $('#drv').value;
+  if (!v) { const t = prompt('输入卡根目录，例如 E:\\'); if (t) setRoot(t); return; }
+  localStorage.setItem('m3u_root', v); syncDrv2();
+});
+
+async function pick(target){
+  const init = $('#drv').value || '';
+  toast('正在打开「选择文件夹」窗口…', 8000);
+  const j = await api('/api/pick_folder', {initial: init});
+  if (j.path){
+    if (target === 'outdir'){
+      $('#outmode').value = '__custom'; $('#outdir').value = j.path;
+      toggleOutdir(); saveState();
+    }
+    else setRoot(j.path);
+  } else toast('没选到目录（可以直接在下拉框里选盘符）');
+}
+
+/* ---------- 页1 ---------- */
+let curJob = null, badCache = 0, tagsLoaded = false, lastRefresh = 0;
+
+const fmtT = s => s < 60 ? Math.round(s) + 's'
+  : Math.floor(s/60) + '分' + String(Math.round(s%60)).padStart(2,'0') + '秒';
+const countBad = () => files.filter(f => f.bad).length;
+
+function setBusy(on){
+  ['scanBtn','reBtn','incBtn'].forEach(id => { const el = $('#'+id); if (el) el.disabled = on; });
+  $('#stopBtn').style.display = on ? '' : 'none';
+  $('#prog').style.display = on ? '' : 'none';
+}
+
+function updateProg(j){
+  let pct, txt;
+  if (j.phase === 'enum'){
+    pct = 8;
+    txt = `枚举文件… 已发现 ${j.found} 个 · 已用 ${fmtT(j.elapsed)}`;
+  } else {
+    pct = j.total ? Math.round(j.done * 100 / j.total) : 0;
+    const eta = j.done > 0 ? Math.max(0, (j.total - j.done) * j.elapsed / j.done) : 0;
+    txt = `读取标签 ${j.done}/${j.total} · ${pct}% · 已用 ${fmtT(j.elapsed)}`
+        + (j.total ? ` · 剩余约 ${fmtT(eta)}` : '')
+        + (j.bad ? ` · 读不出 ${j.bad}` : '');
+  }
+  $('#progfill').style.width = Math.max(4, Math.min(100, pct)) + '%';
+  $('#progtxt').textContent = txt + (j.current ? '   ' + j.current : '');
+}
+
+async function loadIndex(){
+  const root = $('#drv').value;
+  if (!root) return;
+  const j = await api('/api/scan', {root});
+  if (j.error) return toast(j.error);
+  if (!j.cached || !j.count){ if (!curJob) startJob(''); return; }
+  files = j.files;
+  badCache = j.bad || countBad();
+  const alive = new Set(files.map(f => f.rel));
+  chosen = new Set([...chosen].filter(r => alive.has(r)));
+  pl = pl.filter(r => alive.has(r));
+  $('#stat').textContent = `${j.count} 首 · ${j.tagged} 有标签`
+    + (badCache ? ` · ${badCache} 损坏` : '') + ` · 缓存 ${hm(j.ts)}`;
+  renderFiles(); renderPl();
+}
+
+async function startJob(sub){
+  const root = $('#drv').value;
+  if (!root) return toast('先选卡根目录');
+  const j = await api('/api/scan_start', {root, sub: sub || '', workers: +($('#workers').value || 8)});
+  if (j.error) return toast(j.error);
+  curJob = j.job; tagsLoaded = false; lastRefresh = 0; setBusy(true); pollJob();
+}
+
+async function pollJob(){
+  if (!curJob) return;
+  const j = await api('/api/scan_status', {id: curJob});
+  if (j.error){ setBusy(false); curJob = null; return toast(j.error); }
+  updateProg(j);
+  // 枚举一完成就先出列表，标签边读边补
+  if (j.phase === 'tags' && j.total > 0){
+    if (!tagsLoaded){ tagsLoaded = true; await loadIndex(); }
+    else if (Date.now() - lastRefresh > 6000){ lastRefresh = Date.now(); await loadIndex(); }
+  }
+  if (j.phase === 'done' || j.phase === 'cancelled' || j.phase === 'error'){
+    const id = curJob; curJob = null; setBusy(false);
+    await loadIndex();
+    if (j.phase === 'done'){
+      tooltipDone(j);
+    } else if (j.phase === 'cancelled'){
+      toast('已停止（本次结果未写入索引）');
+    } else toast('扫描出错：' + (j.error || '未知'));
+    return;
+  }
+  setTimeout(pollJob, 450);
+}
+
+function tooltipDone(j){
+  toast(`索引完成：${j.count} 首 · 用时 ${j.elapsed}s` + (j.bad ? ` · ${j.bad} 个文件读取失败` : ''), 6500);
+}
+
+async function stopJob(){
+  if (!curJob) return;
+  await api('/api/scan_cancel', {id: curJob});
+  toast('正在停止…', 1500);
+}
+
+async function incScan(){
+  const root = $('#drv').value;
+  if (!root) return toast('先选卡根目录');
+  const j = await api('/api/pick_folder', {initial: root});
+  if (!j.path) return;
+  const norm = p => p.replace(/\//g, '\\').replace(/\\+$/, '');
+  const R = norm(root), P = norm(j.path);
+  if (P.toLowerCase() !== R.toLowerCase() && !P.toLowerCase().startsWith(R.toLowerCase() + '\\'))
+    return toast('选的文件夹不在当前卡根目录里');
+  const rel = P.slice(R.length).replace(/^\\+/, '').replace(/\\/g, '/');
+  if (!rel) return startJob('');
+  toast('只扫描：' + rel, 4000);
+  startJob(rel);
+}
+
+const hm = ts => { const d = new Date(ts*1000);
+  return `${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`; };
+const mmss = s => `${Math.floor(s/60)}:${String(Math.round(s%60)).padStart(2,'0')}`;
+
+function filtered(){
+  const qs = $('#q').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const onlyBad = $('#onlybad').checked;
+  let base = onlyBad ? files.filter(f => f.bad) : files;
+  if (!qs.length) return base;
+  return base.filter(f => { const t = f.tag || {};
+    const s = (f.name+' '+f.dir+' '+(t.title||'')+' '+(t.artist||'')+' '+(t.album||'')).toLowerCase();
+    return qs.every(q => s.includes(q)); });
+}
+
+function renderFiles(){
+  const arr = filtered(), box = $('#files');
+  const noTag = files.filter(f => !f.tag).length;
+  $('#fcnt').textContent = `${arr.length} 个文件` + (chosen.size?` · 已选 ${chosen.size}`:'')
+    + (noTag ? ` · ${noTag} 首无标签` : '');
+  if (!arr.length){ box.innerHTML = '<div class="empty">没有匹配的文件</div>'; return; }
+  const cap = 700, show = arr.slice(0, cap);
+  box.innerHTML = show.map(f => {
+    const t = f.tag || {}, main = t.title || f.name;
+    const sub = [t.artist, t.album].filter(Boolean).join(' · ') || (f.dir || '—');
+    const right = f.empty ? '0 字节' : (f.bad ? '读不出' : (t.dur ? mmss(t.dur) : fmtSize(f.size)));
+    return `
+    <div class="row ${chosen.has(f.rel)?'sel':''}" data-rel="${esc(f.rel)}" title="${esc(f.rel)}" ondblclick="addOne(this.dataset.rel)">
+      <input type="checkbox" ${chosen.has(f.rel)?'checked':''} onclick="event.stopPropagation();toggle(this.dataset.rel,this.checked)" data-rel="${esc(f.rel)}">
+      <span class="nm">${esc(main)}${f.bad?`<span class="badmark">${f.empty?'空文件':'损坏'}</span>`:''}</span>
+      <span class="sb">${esc(sub)}</span>
+      <span class="sz" ${f.bad?'style="color:#ff6b6b"':''}>${right}</span>
+    </div>`; }).join('')
+    + (arr.length>cap ? `<div class="empty">仅显示前 ${cap} 条，输入关键字继续缩小范围</div>` : '');
+}
+const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+
+function toggle(rel, on){ on ? chosen.add(rel) : chosen.delete(rel); renderFiles(); saveState(); }
+function checkAll(on){ filtered().forEach(f => on ? chosen.add(f.rel) : chosen.delete(f.rel)); renderFiles(); saveState(); }
+function sortFiles(k){
+  const cmp = k==='size' ? (a,b)=>b.size-a.size
+    : k==='dir' ? (a,b)=> (a.dir+a.name).localeCompare(b.dir+b.name,'zh')
+    : (a,b)=> a.name.localeCompare(b.name,'zh');
+  files.sort(cmp); renderFiles();
+}
+function addOne(rel){
+  if (pl.includes(rel)) return toast('已在列表里');
+  pl.push(rel); renderPl();
+}
+function addChecked(){
+  const arr = [...chosen];
+  if (!arr.length) return toast('先勾选歌曲');
+  let n = 0;
+  arr.forEach(rel => { if (!pl.includes(rel)) { pl.push(rel); n++; } });
+  renderPl(); toast(`加入 ${n} 首` + (n<arr.length?`（${arr.length-n} 首重复已跳过）`:''));
+}
+function renderPl(){
+  $('#pcnt').textContent = `${pl.length} 首`;
+  const box = $('#pl');
+  if (!pl.length){ box.innerHTML = '<div class="empty">左边勾歌 → 「加入列表」<br>列表内可拖动排序</div>'; saveState(); return; }
+  const byRel = {}; files.forEach(f => byRel[f.rel] = f);
+  box.innerHTML = pl.map((rel,i) => {
+    const f = byRel[rel], t = (f && f.tag) || {};
+    const name = t.title || rel.split('/').pop();
+    const sub = [t.artist].filter(Boolean).join('');
+    return `<div class="plrow" draggable="true" data-i="${i}" title="${esc(rel)}">
+      <span class="idx">${i+1}</span>
+      <span class="nm">${esc(name)}${sub?` <span class="dim2">— ${esc(sub)}</span>`:''}</span>
+      <button class="x" onclick="rmOne(${i})">×</button></div>`;
+  }).join('');
+  box.querySelectorAll('.plrow').forEach(el => {
+    el.onclick = e => { if (e.target.tagName==='BUTTON') return;
+      plCursor = +el.dataset.i;
+      box.querySelectorAll('.plrow').forEach(x=>x.style.background='');
+      el.style.background = '#233050'; };
+    el.ondragstart = e => { e.dataTransfer.setData('text/plain', el.dataset.i); el.classList.add('drag'); };
+    el.ondragend = () => el.classList.remove('drag');
+    el.ondragover = e => { e.preventDefault(); el.classList.add('over'); };
+    el.ondragleave = () => el.classList.remove('over');
+    el.ondrop = e => { e.preventDefault(); el.classList.remove('over');
+      const from = +e.dataTransfer.getData('text/plain'), to = +el.dataset.i;
+      if (from===to) return;
+      const [m] = pl.splice(from,1); pl.splice(to,0,m); renderPl(); };
+  });
+  saveState();
+}
+function rmOne(i){ pl.splice(i,1); renderPl(); }
+function clearPl(){ if (pl.length && confirm('清空播放列表？')) { pl=[]; renderPl(); } }
+function moveSel(d){
+  if (plCursor<0 || plCursor>=pl.length) return toast('先点选一首');
+  const to = plCursor + d;
+  if (to<0 || to>=pl.length) return;
+  const [m] = pl.splice(plCursor,1); pl.splice(to,0,m);
+  plCursor = to; renderPl();
+  const el = $('#pl').querySelector(`.plrow[data-i="${to}"]`); if (el) el.style.background='#233050';
+}
+function sortPl(){ pl.sort((a,b)=> a.split('/').pop().localeCompare(b.split('/').pop(),'zh')); renderPl(); }
+
+function outDir(){
+  const v = $('#outmode').value;
+  return v === '__custom' ? $('#outdir').value.trim() : v;
+}
+function toggleOutdir(){
+  const c = $('#outmode').value === '__custom';
+  $('#outdir').style.display = c ? '' : 'none';
+  $('#outpick').style.display = c ? '' : 'none';
+}
+$('#outmode').addEventListener('change', () => { toggleOutdir(); saveState(); });
+function cfg(){
+  return { root: $('#drv').value, rels: pl, out_dir: outDir(),
+    name: $('#fname').value.trim() || 'Playlist1', mode: $('#mode').value,
+    prefix: $('#prefix').value || 'A:', sep: $('#sep').value,
+    encoding: $('#enc').value, header: $('#header').value,
+    ext: $('#fname').value.toLowerCase().endsWith('m3u8') ? '' : '.m3u' };
+}
+async function preview(){
+  if (!pl.length) return toast('列表是空的');
+  const j = await api('/api/save', Object.assign(cfg(), {dry_run:true}));
+  if (j.error) return toast(j.error);
+  $('#pv').textContent = j.lines.join('\n') + (j.lines.length>=400?'\n…':'' );
+  if (j.warns && j.warns.length) toast(j.warns[0], 6000);
+}
+async function save(){
+  if (!pl.length) return toast('列表是空的');
+  const j = await api('/api/save', cfg());
+  if (j.error) return toast(j.error);
+  $('#pv').textContent = j.preview.join('\n');
+  toast(`已保存 ${j.count} 首 → ${j.path}（${j.bytes} 字节，${$('#enc').value}）　拔卡前记得先「安全弹出」`, 6500);
+  if (j.warns && j.warns.length) toast(j.warns[0], 6000);
+}
+
+/* ---------- 页2 ---------- */
+async function findM3U(){
+  const root = $('#drv2').value || $('#drv').value;
+  if (!root) return toast('先选卡根目录');
+  const j = await api('/api/find_m3u', {root});
+  if (j.error) return toast(j.error);
+  m3us = j.items; mChosen.clear();
+  $('#mstat').textContent = `${j.count} 个 m3u`;
+  const box = $('#mlist');
+  box.innerHTML = m3us.length ? m3us.map(m => `
+    <div class="row" data-p="${esc(m.path)}" onclick="this.querySelector('input').click()">
+      <input type="checkbox" onclick="event.stopPropagation()" onchange="mToggle(this.dataset.p,this.checked)" data-p="${esc(m.path)}">
+      <span class="nm">${esc(m.name)}</span>
+      <span class="dr">${esc(m.rel)}</span>
+      <span class="sz">${fmtSize(m.size)}</span>
+    </div>`).join('') : '<div class="empty">这个目录下没有找到 .m3u / .m3u8</div>';
+}
+function mToggle(p,on){ on ? mChosen.add(p) : mChosen.delete(p); }
+function checkM(on){ m3us.forEach(m => on ? mChosen.add(m.path) : mChosen.delete(m.path));
+  $('#mlist').querySelectorAll('input[type=checkbox]').forEach(c => c.checked = on); }
+
+function rcfg(){
+  return { paths: [...mChosen], card_root: $('#drv2').value || $('#drv').value,
+    mode: $('#rmode').value, prefix: $('#rprefix').value || 'A:',
+    sep: $('#rsep').value, encoding: $('#renc').value, backup: $('#bak').checked };
+}
+async function rewrite(dry){
+  if (!mChosen.size) return toast('先勾选要处理的 m3u');
+  if (!dry && !confirm(`将改写 ${mChosen.size} 个文件${$('#bak').checked?'（保留 .bak 备份）':''}，继续？`)) return;
+  const j = await api('/api/rewrite', Object.assign(rcfg(), {dry_run: dry}));
+  if (j.error) return toast(j.error);
+  const rs = j.results || [];
+  const out = rs.map(r => r.error ? `✗ ${r.path}\n    ${r.error}`
+    : `${dry?'【预览】':'【已写入】'} ${r.path}\n  改动 ${r.changed}/${r.total} 行\n  原: ${r.before[0]||''}\n  新: ${r.after[0]||''}`).join('\n\n');
+  $('#rpv').textContent = out;
+  toast(dry ? `预览完成：共 ${rs.length} 个文件` : `已处理 ${rs.filter(r=>r.written).length} 个文件`);
+}
+
+/* ---------- 初始化 ---------- */
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
+  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));
+  document.querySelectorAll('.page').forEach(x=>x.classList.remove('on'));
+  t.classList.add('on'); $('#'+t.dataset.p).classList.add('on');
+});
+/* ---------- 上次状态 ---------- */
+const SKEY = 'm3u_state_v2';
+let restoring = false;
+function volRel(){
+  const root = $('#drv').value || '';
+  const d = drives.find(x => root.toLowerCase().startsWith(x.root.toLowerCase()));
+  if (!d) return { vol: '', rel: '', root };
+  return { vol: d.serial || '', rel: root.slice(d.root.length).replace(/^\\+/, ''), root };
+}
+function saveState(){
+  if (restoring) return;
+  try{
+    const v = volRel();
+    localStorage.setItem(SKEY, JSON.stringify({
+      root: $('#drv').value, vol: v.vol, rel: v.rel,
+      pl, chosen: [...chosen], q: $('#q').value,
+      outmode: $('#outmode').value, outdir: $('#outdir').value, fname: $('#fname').value,
+      mode: $('#mode').value, prefix: $('#prefix').value, sep: $('#sep').value,
+      enc: $('#enc').value, header: $('#header').value, workers: $('#workers').value }));
+  }catch(e){}
+}
+function applyState(){
+  let s = null;
+  try{ s = JSON.parse(localStorage.getItem(SKEY) || 'null'); }catch(e){}
+  if (!s) return;
+  restoring = true;
+  ['outmode','outdir','fname','mode','prefix','sep','enc','header','q','workers'].forEach(k => {
+    const el = $('#' + k);
+    if (el && s[k] != null && s[k] !== '') el.value = s[k];
+  });
+  toggleOutdir();
+  // 卡每次插进来盘符可能不同 —— 按卷序列号把它找回来
+  if (s.vol){
+    const d = drives.find(x => x.serial === s.vol);
+    if (d) setRoot((d.root + (s.rel || '')).replace(/\\+$/, ''));
+  } else if (s.root && !$('#drv').value){
+    setRoot(s.root);
+  }
+  const cur = volRel();
+  const same = s.vol ? (cur.vol === s.vol && (s.rel || '') === cur.rel) : (s.root === cur.root);
+  if (same){
+    pl = s.pl || []; chosen = new Set(s.chosen || []);
+    if (pl.length) toast('已恢复上次的播放列表：' + pl.length + ' 首');
+  }
+  restoring = false;
+}
+document.addEventListener('change', saveState);
+$('#q').addEventListener('input', saveState);
+$('#q').addEventListener('keydown', e => { if (e.key==='Enter') addChecked(); });
+(async () => {
+  await refreshDrives();
+  const q = new URLSearchParams(location.search).get('root');
+  if (q) setRoot(q.replace(/\\+$/, ''));
+  applyState();
+  if ($('#drv').value) loadIndex();
+})();
+</script></body></html>
+"""
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == '--selftest':
+        return selftest()
+    url = 'http://127.0.0.1:%d/' % PORT
+    try:
+        srv = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
+    except OSError as e:
+        # 已经在跑了（重复双击）：直接把浏览器指过去，不要抛错误
+        if getattr(e, 'errno', None) in (48, 98, 10048) or 'address' in str(e).lower() or '10048' in str(e):
+            print('  已经在运行了，直接打开： %s' % url)
+            webbrowser.open(url)
+            time.sleep(2)
+            return
+        raise
+    print('  HiFi 播放列表工具 v%s  ->  %s' % (APP_VERSION, url))
+    print('  索引缓存目录： %s' % CACHE_DIR)
+    print('  关闭这个窗口即停止。')
+    if '--no-open' not in sys.argv:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+def selftest():
+    """自检：扫描 / 生成 / 重写 三条链路"""
+    import tempfile
+    base = tempfile.mkdtemp(prefix='m3u_')
+    card = os.path.join(base, 'card')
+    deep = os.path.join(card, 'other', '[测试][Hi-Res]けいおん! はいれぞ', 'Hi-Res')
+    os.makedirs(deep)
+    for n in ['001-夜に駆ける.flac', 'Don\'t say lazy [5人Ver.].mp3', '02. 軌跡.flac']:
+        open(os.path.join(deep, n), 'wb').write(b'x' * 1024)
+    open(os.path.join(card, 'other', 'readme.txt'), 'w').write('no')
+    files, tr = scan_audio(card)
+    print('scan:', len(files), 'truncated=', tr)
+    for f in files:
+        print('   ', f['rel'])
+    rels = [f['rel'] for f in files]
+    lines, warns = build_lines(rels, card, card, 'device', 'A:', '\\', 'none')
+    print('device mode ->'); [print('   ', l) for l in lines]
+    t = os.path.join(card, 'P.m3u')
+    n = write_text(t, lines, 'utf-8', True)
+    print('written', n, 'bytes; head=', open(t, 'rb').read(20))
+    # 重写：改成当前盘符，再改回 A:
+    r1 = rewrite_one(t, card, 'local', 'A:', '\\', 'utf-8')
+    print('rewrite->local changed', r1['changed'], r1['after'][:2])
+    r2 = rewrite_one(t, card, 'device', 'A:', '\\', 'utf-8')
+    print('rewrite->device changed', r2['changed'], r2['after'][:2])
+    same = open(t, 'rb').read() == ('\r\n'.join(lines) + '\r\n').encode('utf-8')
+    print('roundtrip identical:', same)
+    # 相对路径
+    lines2, w2 = build_lines(rels, card, card, 'relative', 'A:', '\\', 'none')
+    print('relative ->', lines2[:2], 'warns', w2)
+    import shutil
+    shutil.rmtree(base, ignore_errors=True)
+
+
+if __name__ == '__main__':
+    main()

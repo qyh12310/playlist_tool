@@ -25,7 +25,7 @@ PORT = 8765
 HERE = (os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)
         else os.path.dirname(os.path.abspath(__file__)))
 CACHE_DIR = os.path.join(HERE, 'cache')
-APP_VERSION = '1.0.0'
+APP_VERSION = '1.0.1'
 TAG_WORKERS = int(os.environ.get('M3U_WORKERS') or 8)
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -779,6 +779,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- 业务路由
     def route(self, path, d):
+        if path == '/api/drives':
+            return {'drives': list_drives()}
+
         if path == '/api/scan':
             root = d.get('root') or ''
             if not os.path.isdir(root):
@@ -1157,6 +1160,20 @@ async function api(path, body){
 }
 
 /* ---------- 盘符 ---------- */
+const normRoot = p => String(p || '').replace(/[\\/]+$/, '').toLowerCase();
+function driveOf(root){
+  const r = normRoot(root);
+  if (!r) return null;
+  return drives.find(x => normRoot(x.root) === r
+                      || r.startsWith(normRoot(x.root) + '\\')
+                      || r.startsWith(normRoot(x.root) + '/')) || null;
+}
+function relOf(root, base){
+  let r = String(root).replace(/\//g, '\\');
+  const b = String(base).replace(/[\\/]+$/, '');
+  if (!r.toLowerCase().startsWith(b.toLowerCase())) return '';
+  return r.slice(b.length).replace(/^\\+/, '').replace(/\\/g, '/');
+}
 async function refreshDrives(){
   const j = await api('/api/drives');
   drives = j.drives || [];
@@ -1164,16 +1181,25 @@ async function refreshDrives(){
     `<option value="${d.root}">${d.letter}  ${d.type}${d.label?' · '+d.label:''}${d.total_gb?'  ['+d.free_gb+'/'+d.total_gb+'G]':''}</option>`).join('');
   $('#drv').innerHTML = opts + `<option value="">— 手动输入 —</option>`;
   $('#drv2').innerHTML = opts;
-  const prev = localStorage.getItem('m3u_root') || '';
-  const has = v => [...$('#drv').options].some(o => o.value === v);
+
+  // 优先按「卷序列号」找回上次那张卡：盘符会变，序列号不会
+  const s = loadState();
   let sel = '';
-  if (prev && has(prev)) sel = prev;
-  else {
-    const rem = drives.find(d => d.type.includes('可移动') && d.total_gb > 0)
-             || drives.find(d => d.type.includes('可移动')) || drives[0];
-    if (rem) sel = rem.root;
+  if (s && s.vol){
+    const d = drives.find(x => x.serial === s.vol);
+    if (d) sel = d.root + (s.rel || '').replace(/\//g, '\\');
   }
-  if (sel) { $('#drv').value = sel; $('#drv').removeAttribute('data-custom'); }
+  if (!sel){
+    const ved = drives.find(d => d.type.includes('可移动') && d.total_gb > 0)
+              || drives.find(d => d.type.includes('可移动')) || drives[0];
+    if (ved) sel = ved.root;
+  }
+  if (sel) setRoot(sel);
+  if (s && s.vol){
+    const d = drives.find(x => x.serial === s.vol);
+    if (d && normRoot(d.root) !== normRoot(s.root || ''))
+      toast(`按卷序列号找回上次的卡：${(s.root || '').replace(/\\+$/, '')} → ${d.letter}`);
+  }
   syncDrv2();
 }
 function syncDrv2(){
@@ -1184,14 +1210,23 @@ function syncDrv2(){
 }
 function setRoot(v){
   if (!v) return;
-  if (![...$('#drv').options].some(o => o.value === v))
-    $('#drv').innerHTML += `<option value="${v}">${v}</option>`;
-  $('#drv').value = v; localStorage.setItem('m3u_root', v); syncDrv2();
+  v = String(v).replace(/\//g, '\\');
+  const d = driveOf(v);
+  if (d && normRoot(v) === normRoot(d.root)) v = d.root;   // 'G:' / 'g:/' 统一成 'G:\'
+  if (![...$('#drv').options].some(o => o.value === v)){
+    const label = d ? `${d.letter}  ${d.type}${d.label ? ' · ' + d.label : ''}` : v;
+    $('#drv').innerHTML += `<option value="${v}">${label}</option>`;
+  }
+  $('#drv').value = v;
+  localStorage.setItem('m3u_root', v);
+  const vv = volRel();
+  if (vv.vol) localStorage.setItem('m3u_vol', vv.vol + '|' + vv.rel);
+  syncDrv2();
 }
 $('#drv').addEventListener('change', () => {
   const v = $('#drv').value;
   if (!v) { const t = prompt('输入卡根目录，例如 E:\\'); if (t) setRoot(t); return; }
-  localStorage.setItem('m3u_root', v); syncDrv2();
+  setRoot(v);
 });
 
 async function pick(target){
@@ -1483,13 +1518,16 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   t.classList.add('on'); $('#'+t.dataset.p).classList.add('on');
 });
 /* ---------- 上次状态 ---------- */
-const SKEY = 'm3u_state_v2';
+const SKEY = 'm3u_state_v3';
 let restoring = false;
+function loadState(){
+  try{ return JSON.parse(localStorage.getItem(SKEY) || 'null'); }catch(e){ return null; }
+}
 function volRel(){
   const root = $('#drv').value || '';
-  const d = drives.find(x => root.toLowerCase().startsWith(x.root.toLowerCase()));
+  const d = driveOf(root);
   if (!d) return { vol: '', rel: '', root };
-  return { vol: d.serial || '', rel: root.slice(d.root.length).replace(/^\\+/, ''), root };
+  return { vol: d.serial || '', rel: relOf(root, d.root), root };
 }
 function saveState(){
   if (restoring) return;
@@ -1504,8 +1542,7 @@ function saveState(){
   }catch(e){}
 }
 function applyState(){
-  let s = null;
-  try{ s = JSON.parse(localStorage.getItem(SKEY) || 'null'); }catch(e){}
+  const s = loadState();
   if (!s) return;
   restoring = true;
   ['outmode','outdir','fname','mode','prefix','sep','enc','header','q','workers'].forEach(k => {
@@ -1513,12 +1550,13 @@ function applyState(){
     if (el && s[k] != null && s[k] !== '') el.value = s[k];
   });
   toggleOutdir();
-  // 卡每次插进来盘符可能不同 —— 按卷序列号把它找回来
+  // 卷序列号优先：盘符换了也要把卡找回来
   if (s.vol){
     const d = drives.find(x => x.serial === s.vol);
-    if (d) setRoot((d.root + (s.rel || '')).replace(/\\+$/, ''));
-  } else if (s.root && !$('#drv').value){
-    setRoot(s.root);
+    if (d) setRoot(d.root + (s.rel || '').replace(/\//g, '\\'));
+  } else if (s.root){
+    const d = driveOf(s.root);
+    if (!d || d.total_gb > 0) setRoot(s.root);   // 空读卡器槽位就不要沿用了
   }
   const cur = volRel();
   const same = s.vol ? (cur.vol === s.vol && (s.rel || '') === cur.rel) : (s.root === cur.root);

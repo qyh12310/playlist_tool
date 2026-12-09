@@ -1,0 +1,12 @@
+# 运行产物
+cache/
+build/
+dist/
+__pycache__/
+*.spec
+*.log
+_dmg.json
+
+# 备份文件
+*.bak
+*.tmp

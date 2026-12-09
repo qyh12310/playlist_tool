@@ -26,7 +26,7 @@ PORT = 8765
 HERE = (os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)
         else os.path.dirname(os.path.abspath(__file__)))
 CACHE_DIR = os.path.join(HERE, 'cache')
-APP_VERSION = '1.2.0'
+APP_VERSION = '1.2.1'
 TAG_WORKERS = int(os.environ.get('M3U_WORKERS') or 8)
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -247,8 +247,9 @@ def _parse_id3(buf, v2_ver=None):
 
 
 def _tags_flac(path):
-    """一次读 16KB 头解析；注释块更大时才补读，减少 SD 卡随机读次数"""
+    """读 16KB 头解析；块链跨出缓冲区时按绝对偏移补读（大封面专辑必有）"""
     with open(path, 'rb') as f:
+        base = 0                      # buf[0] 对应的文件绝对偏移
         buf = f.read(16384)
         id3 = {}
         # 有些工具会把 ID3v2 贴在 FLAC 前面（不符合规范，但确实存在）
@@ -256,21 +257,33 @@ def _tags_flac(path):
             id3 = _parse_id3(buf)
             skip = 10 + _syncsafe(buf[6:10]) + (10 if buf[5] & 0x10 else 0)
             f.seek(skip)
+            base = skip
             buf = f.read(16384)
         if buf[:4] != b'fLaC':
             return id3
-        pos, out = 4, {}
+
+        def get(off, n):
+            """保证 buf 从 base 起连续覆盖 [off, off+n)，返回该区间字节"""
+            nonlocal buf, base
+            st = off - base
+            if st < 0 or st > len(buf):        # 前面的块太大，整段重定位
+                f.seek(off)
+                base, buf = off, f.read(max(n, 16384))
+                st = 0
+            if st + n > len(buf):              # 尾部不够，从 buf 末尾接着读
+                f.seek(base + len(buf))
+                buf += f.read(st + n - len(buf))
+            return buf[st:st + n]
+
+        off, out = 4, {}
         for _ in range(64):
-            if pos + 4 > len(buf):
-                f.seek(pos)
-                more = f.read(262144)
-                buf = buf[:pos] + more
-                if pos + 4 > len(buf):
-                    break
-            last, typ = buf[pos] & 0x80, buf[pos] & 0x7f
-            ln = int.from_bytes(buf[pos + 1:pos + 4], 'big')
+            hdr = get(off, 4)
+            if len(hdr) < 4:
+                break
+            last, typ = hdr[0] & 0x80, hdr[0] & 0x7f
+            ln = int.from_bytes(hdr[1:4], 'big')
             if typ == 0 and ln >= 18:
-                b = buf[pos + 4:pos + 4 + ln]
+                b = get(off + 4, ln)
                 if len(b) >= 18:
                     sr = int.from_bytes(b[10:13], 'big') >> 4
                     total = ((b[13] & 0x0f) << 32) | int.from_bytes(b[14:18], 'big')
@@ -278,14 +291,10 @@ def _tags_flac(path):
                         out['dur'] = round(total / sr)
                 if last:
                     break
-                pos += 4 + ln
+                off += 4 + ln
                 continue
             if typ == 4:
-                if pos + 4 + ln <= len(buf):
-                    body = buf[pos + 4:pos + 4 + ln]
-                else:
-                    f.seek(pos + 4)
-                    body = f.read(ln)
+                body = get(off + 4, ln)
                 r = _norm(_vorbis(body), out)
                 if not r.get('title') and id3.get('title'):
                     r['title'] = id3['title']
@@ -294,7 +303,7 @@ def _tags_flac(path):
                 if 'dur' in out:
                     r['dur'] = out['dur']
                 return r
-            pos += 4 + ln
+            off += 4 + ln
             if last:
                 break
         if id3:
@@ -439,52 +448,64 @@ def _tags_mp3(path):
 def _tags_wav(path):
     out = {}
     try:
-        with open(path, 'rb') as f:
-            h = f.read(8192)
+        f = open(path, 'rb')
     except OSError:
         return {}
-    if h[:4] != b'RIFF' or h[8:12] != b'WAVE':
-        return {}
-    brate, data = 0, 0
-    pos = 12
-    while pos + 8 <= len(h):
-        cid, ln = h[pos:pos + 4], int.from_bytes(h[pos + 4:pos + 8], 'little')
-        if cid == b'fmt ' and pos + 24 <= len(h):
-            ch = int.from_bytes(h[pos + 10:pos + 12], 'little')
-            sr = int.from_bytes(h[pos + 12:pos + 16], 'little')
-            brate = int.from_bytes(h[pos + 16:pos + 20], 'little')
-            bits = int.from_bytes(h[pos + 22:pos + 24], 'little')
-            if not brate and ch and sr and bits:
-                brate = ch * sr * bits // 8
-        elif cid == b'data':
-            data = ln
-            break
-        elif cid == b'LIST':
-            blob = h[pos + 8:pos + 8 + min(ln, 4096)]
-            if blob[:4] == b'INFO':
-                q = 4
-                while q + 8 <= len(blob):
-                    k, vl = blob[q:q + 4], int.from_bytes(blob[q + 4:q + 8], 'little')
-                    if vl <= 0:
-                        break
-                    val = blob[q + 8:q + 8 + vl].split(b'\x00')[0].decode('utf-8', 'replace').strip()
-                    k = k.decode('latin-1')
-                    if k == 'INAM' and val:
-                        out['title'] = val
-                    elif k == 'IART' and val:
-                        out['artist'] = val
-                    elif k == 'IPRD' and val:
-                        out['album'] = val
-                    q += 8 + vl + (vl & 1)
-        if ln <= 0:
-            break
-        pos += 8 + ln + (ln & 1)
-    if brate:
-        sz = os.path.getsize(path)
-        if not data or data > sz:
-            data = max(0, sz - 44)
-        out['dur'] = round(data / brate)
-    return out
+    with f:
+        h = f.read(12)
+        if h[:4] != b'RIFF' or h[8:12] != b'WAVE':
+            return {}
+        brate, data = 0, 0
+        pos = 12
+        # 顺序走完整条块链：data 之后可能还有 id3 / LIST（抓轨工具常见）
+        for _ in range(64):
+            f.seek(pos)
+            h = f.read(8)
+            if len(h) < 8:
+                break
+            cid, ln = h[:4], int.from_bytes(h[4:8], 'little')
+            if cid == b'fmt ' and ln >= 16:
+                b = f.read(min(ln, 64))
+                if len(b) >= 16:
+                    ch = int.from_bytes(b[2:4], 'little')
+                    sr = int.from_bytes(b[4:8], 'little')
+                    brate = int.from_bytes(b[8:12], 'little')
+                    bits = int.from_bytes(b[14:16], 'little')
+                    if not brate and ch and sr and bits:
+                        brate = ch * sr * bits // 8
+            elif cid == b'data':
+                data = ln
+            elif cid in (b'id3 ', b'ID3 '):
+                t = _parse_id3(f.read(min(ln, 4 * 1024 * 1024)))
+                for k, v in t.items():
+                    if v and not out.get(k):
+                        out[k] = v
+            elif cid == b'LIST':
+                blob = f.read(min(ln, 65536))
+                if blob[:4] == b'INFO':
+                    q = 4
+                    while q + 8 <= len(blob):
+                        k, vl = blob[q:q + 4], int.from_bytes(blob[q + 4:q + 8], 'little')
+                        if vl <= 0:
+                            break
+                        val = blob[q + 8:q + 8 + vl].split(b'\x00')[0].decode('utf-8', 'replace').strip()
+                        k = k.decode('latin-1')
+                        if k == 'INAM' and val and not out.get('title'):
+                            out['title'] = val
+                        elif k == 'IART' and val and not out.get('artist'):
+                            out['artist'] = val
+                        elif k == 'IPRD' and val and not out.get('album'):
+                            out['album'] = val
+                        q += 8 + vl + (vl & 1)
+            if ln <= 0:
+                break
+            pos += 8 + ln + (ln & 1)
+        if brate:
+            sz = os.path.getsize(path)
+            if not data or data > sz:
+                data = max(0, sz - 44)
+            out['dur'] = round(data / brate)
+        return out
 
 
 def _tags_dsf(path):
@@ -672,9 +693,16 @@ def _tags_mp4(path):
             if typ == b'moov':
                 head = f.read(min(size - 8, 512 * 1024))
                 grab(head)
-                if not out.get('title') and size - 8 > len(head):
+                # 大封面（covr）常把 ©ART / ©alb 顶到 1MB 之外：先补读尾部，再全读兜底
+                if (not out.get('title') or not out.get('artist')
+                        or not out.get('album')) and size - 8 > len(head):
+                    tail = min(size - 8, 512 * 1024)
+                    f.seek(pos + 8 + (size - 8) - tail)
+                    grab(f.read(tail))
+                if (not out.get('title') or not out.get('artist')
+                        or not out.get('album')) and 8 < size <= 16 * 1024 * 1024:
                     f.seek(pos + 8)
-                    grab(f.read(min(size - 8, 16 * 1024 * 1024)))
+                    grab(f.read(size - 8))
                 break
             pos += size
     return _norm({k.upper(): v for k, v in out.items()}) | (
@@ -878,6 +906,58 @@ def _scan_worker(job, workers=8, with_tags=True):
                     return
         job['added'] = _merge_save(root, sub, _strip(entries), job['bad'])
         job['phase'] = 'done'
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        job['error'] = '%s: %s' % (type(e).__name__, e)
+        job['phase'] = 'error'
+    finally:
+        job['t1'] = time.time()
+
+
+def _need_tag(f):
+    t = f.get('tag') or {}
+    return not t.get('title') or not t.get('artist') or not t.get('album')
+
+
+def _repair_worker(job, workers=8):
+    """只重读「缺曲名/歌手/专辑」的文件，其余索引与顺序原样保留"""
+    root = job['root']
+    try:
+        c = load_cache(root)
+        if not c:
+            job['phase'] = 'error'
+            job['error'] = '这个目录还没有索引，先扫描一次'
+            return
+        files = c['files']
+        need = [f for f in files if _need_tag(f) and not f.get('empty')]
+        job['files'] = files
+        job['phase'] = 'tags'
+        job['found'] = len(files)
+        job['total'] = len(need)
+        fixed = 0
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futs = {ex.submit(_tag_task, os.path.join(root, f['rel'].replace('/', os.sep))): f
+                    for f in need}
+            for fut in as_completed(futs):
+                f = futs[fut]
+                try:
+                    tags, _ok = fut.result()
+                except Exception:
+                    tags = {}
+                if tags and (tags.get('title') or tags.get('artist') or tags.get('album')):
+                    old = f.get('tag') or {}
+                    old.update({k: v for k, v in tags.items() if v})
+                    f['tag'] = old
+                    fixed += 1
+                job['done'] += 1
+                job['current'] = f['rel']
+                if job['cancel']:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    break
+        job['added'] = fixed
+        save_cache(root, files, bad=c.get('bad', 0))
+        job['phase'] = 'cancelled' if job['cancel'] else 'done'
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -1598,11 +1678,22 @@ class Handler(BaseHTTPRequestHandler):
                 daemon=True).start()
             return {'job': job['id']}
 
+        if path == '/api/repair_tags':
+            root = d.get('root') or ''
+            if not os.path.isdir(root):
+                return {'error': '目录不存在：%s' % root}
+            job = _job_new('repair', os.path.abspath(root), '')
+            threading.Thread(target=_repair_worker,
+                             args=(job, int(d.get('workers') or TAG_WORKERS)),
+                             daemon=True).start()
+            return {'job': job['id']}
+
         if path == '/api/scan_status':
             job = JOBS.get(d.get('id') or '')
             if not job:
                 return {'error': '任务不存在或已结束'}
-            return {'id': job['id'], 'phase': job['phase'], 'found': job['found'],
+            return {'id': job['id'], 'kind': job['kind'], 'phase': job['phase'],
+                    'found': job['found'],
                     'done': job['done'], 'total': job['total'], 'bad': job['bad'],
                     'current': job['current'],
                     'elapsed': round((job['t1'] or time.time()) - job['t0'], 1),
@@ -1864,6 +1955,7 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
   <button class="ghost" onclick="pick('')">浏览…</button>
   <button class="pri" id="scanBtn" onclick="loadIndex()">扫描 / 载入</button>
   <button class="ghost" id="incBtn" onclick="incScan()">增量扫描…</button>
+  <button class="ghost" id="fixBtn" onclick="repairTags()">补全标签</button>
   <button class="ghost" id="reBtn" onclick="startJob('')">重建全部</button>
   <button class="ghost" id="stopBtn" onclick="stopJob()" style="display:none;color:#ff9b9b">停止</button>
   <span id="stat" class="tag">未扫描</span>
@@ -2133,7 +2225,7 @@ const fmtT = s => s < 60 ? Math.round(s) + 's'
 const countBad = () => files.filter(f => f.bad).length;
 
 function setBusy(on){
-  ['scanBtn','reBtn','incBtn'].forEach(id => { const el = $('#'+id); if (el) el.disabled = on; });
+  ['scanBtn','reBtn','incBtn','fixBtn'].forEach(id => { const el = $('#'+id); if (el) el.disabled = on; });
   $('#stopBtn').style.display = on ? '' : 'none';
   $('#prog').style.display = on ? '' : 'none';
 }
@@ -2146,7 +2238,7 @@ function updateProg(j){
   } else {
     pct = j.total ? Math.round(j.done * 100 / j.total) : 0;
     const eta = j.done > 0 ? Math.max(0, (j.total - j.done) * j.elapsed / j.done) : 0;
-    txt = `读取标签 ${j.done}/${j.total} · ${pct}% · 已用 ${fmtT(j.elapsed)}`
+    txt = `${j.kind === 'repair' ? '补读标签' : '读取标签'} ${j.done}/${j.total} · ${pct}% · 已用 ${fmtT(j.elapsed)}`
         + (j.total ? ` · 剩余约 ${fmtT(eta)}` : '')
         + (j.bad ? ` · 读不出 ${j.bad}` : '');
   }
@@ -2184,7 +2276,7 @@ async function pollJob(){
   if (j.error){ setBusy(false); curJob = null; return toast(j.error); }
   updateProg(j);
   // 枚举一完成就先出列表，标签边读边补
-  if (j.phase === 'tags' && j.total > 0){
+  if (j.phase === 'tags' && j.total > 0 && j.kind !== 'repair'){
     if (!tagsLoaded){ tagsLoaded = true; await loadIndex(); }
     else if (Date.now() - lastRefresh > 6000){ lastRefresh = Date.now(); await loadIndex(); }
   }
@@ -2202,7 +2294,18 @@ async function pollJob(){
 }
 
 function tooltipDone(j){
+  if (j.kind === 'repair')
+    return toast(j.total ? `补全标签完成：补回 ${j.added} 首 · 用时 ${j.elapsed}s`
+                         : '没有需要补全的标签（曲名/歌手/专辑都齐）', 6000);
   toast(`索引完成：${j.count} 首 · 用时 ${j.elapsed}s` + (j.bad ? ` · ${j.bad} 个文件读取失败` : ''), 6500);
+}
+
+async function repairTags(){
+  const root = $('#drv').value;
+  if (!root) return toast('先选卡根目录');
+  const j = await api('/api/repair_tags', {root, workers: +($('#workers').value || 8)});
+  if (j.error) return toast(j.error);
+  curJob = j.job; tagsLoaded = false; lastRefresh = 0; setBusy(true); pollJob();
 }
 
 async function stopJob(){

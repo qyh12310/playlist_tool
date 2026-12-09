@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -25,7 +26,7 @@ PORT = 8765
 HERE = (os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)
         else os.path.dirname(os.path.abspath(__file__)))
 CACHE_DIR = os.path.join(HERE, 'cache')
-APP_VERSION = '1.0.2'
+APP_VERSION = '1.1.0'
 TAG_WORKERS = int(os.environ.get('M3U_WORKERS') or 8)
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -37,6 +38,7 @@ AUDIO_EXTS = {
 SKIP_DIRS = {
     'system volume information', '$recycle.bin', 'recycled', 'found.000',
     '.trash', '.trashes', '.spotlight-v100', '.fseventsd',
+    '_dupes_review', '_m3utest', '_inctest',
 }
 DRIVE_RE = re.compile(r'^([A-Za-z]):[\\/]')
 _NUM_RE = re.compile(r'(\d+)')
@@ -1024,7 +1026,334 @@ def pick_folder(initial=''):
 
 
 # ---------------------------------------------------------------- HTTP 服务
+# ================= 重复曲目检测 =================
+DUP_BR = re.compile(r'[\(\（\[\【]([^\)）\]\】]*)[\)）\]\】]')
+_ROMAN = re.compile(r'(?<![a-z])(x{0,3})(ix|iv|v?i{0,3})(?![a-z])')
+_GSYM = re.compile(r'[△▽○●◎☆★♪♬♩※]')
+_GKEY = re.compile(r'\b([a-g])\s?(major|minor|moll|dur)\b')
+_CNUM = re.compile(r'第([一二三四五六七八九十]+)')
+
+# 版本类别：命中即视为「同一首的不同版本」，不参与合并
+DUP_VER_RULES = [
+    ('remaster', ('remaster', 'remastered', 'remastering', 'リマスター', '重制', '重製')),
+    ('offvocal', ('off vocal', 'off-vocal', 'offvocal', 'no lead', 'no-lead', 'ナシ',
+                  'なし', 'アカペラ', 'アカペラアレンジ', 'acapella', 'a cappella', 'acappella',
+                  'カラオケ', 'karaoke', '伴奏', 'オフボーカル', 'オフヴォーカル')), 
+    ('instrumental', ('instrumental', 'inst.', 'inst ', 'インスト')),
+    ('size', ('size', 'サイズ')),
+    ('chorus', ('合唱', '独唱', 'ソロ', 'solo', 'デュエット', 'duet', 'chorus', 'コーラス',
+                '全員', 'ユニット', 'all star')),
+    ('other', ('ver', 'version', 'mix', 'remix', 'arrange', 'アレンジ', 'edit', 'cover',
+               'カバー', 'live', 'acoustic', 'demo', '8bit', 'piano', '弾き語り', 'reprise',
+               'リミックス', 'take', 'リテイク')),
+]
+DUP_SRC_KW = ('from ', '原曲', 'tvアニメ', 'アニメ', '主題歌', '主题歌', 'より', 'ost',
+              'サントラ', 'original cover', '収録', 'オープニング', 'エンディング', 'ed ', 'op ')
+
+DUP_OPTS_DEFAULT = {
+    'diff_artist': False,        # 同名同长但歌手不同 → 列进「疑似」
+    'same_artist_diff_dur': True,  # 同歌手同名但时长不同 → 列进「版本」
+    'remaster': True,
+    'offvocal': True,
+    'instrumental': True,
+    'size': True,
+    'chorus': True,
+    'other': True,
+    'merge_alias': True,         # 括号=译名 → 视为同一首
+    'drop_source': True,         # 括号=来源说明 → 当噪音
+    'merge_case': True,          # 大小写/标点/全半角差异 → 视为同名
+    'merge_artist': True,        # 歌手标签多值/译名 → 视为同一歌手
+}
+
+
+def _dnorm(s):
+    import unicodedata
+    s = unicodedata.normalize('NFKC', s or '').casefold()
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+def _art_tokens(s):
+    """歌手串 -> 名字集合。多值分隔符不统一（, ; / 、 & ×），括号里常有译名/声优"""
+    t = _dnorm(s)
+    t = DUP_BR.sub(lambda m: ' ' + m.group(1) + ' ', t)      # 括号内容也算名字（译名/声优）
+    t = re.sub(r'\b(cv|from|feat|ft|with|the)\b\.?\s*[:：]?', ' ', t)
+    parts = re.split(r'[;,/、&×|]+', t)
+    toks = set()
+    for p in parts:
+        p = re.sub(r'[^0-9a-z\u3040-\u30ff\u3400-\u9fff]+', '', p)
+        if len(p) >= 2 and p not in ('cv', 'feat', 'ft', 'from', 'the'):
+            toks.add(p)
+    return frozenset(toks)
+
+
+def _br_class(b, base):
+    nb = _dnorm(b)
+    for cls, kws in DUP_VER_RULES:
+        for kw in kws:
+            if kw in nb:
+                return cls, kw.replace(' ', '')
+    if any(k in nb for k in DUP_SRC_KW):
+        return 'source', ''
+    hanz = re.search(r'[\u4e00-\u9fff]', b)
+    kana = re.search(r'[\u3040-\u30ff]', b)
+    latin = re.search(r'[A-Za-z]', b)
+    has_digit = re.search(r'\d', b)
+    base_kana = re.search(r'[\u3040-\u30ff]', base)
+    base_hanz = re.search(r'[\u4e00-\u9fff]', base)
+    base_latin = re.search(r'[A-Za-z]', base)
+    if not has_digit:
+        if hanz and not latin and not kana:                     # (千本樱)
+            if base_kana or base_hanz:
+                return 'alias', ''
+        if latin and not hanz and not kana and len(b) <= 20:    # (Initial)
+            if base_kana or base_hanz:
+                return 'alias', ''
+    return 'content', ''
+
+
+def _dup_parts(title, opts):
+    t = _dnorm(title)
+    base = t
+    sig, disc, alias, content = set(), set(), [], []
+    for m in DUP_BR.finditer(t):
+        inner = m.group(1)
+        cls, kw = _br_class(inner, DUP_BR.sub(' ', t))
+        if cls in ('remaster', 'offvocal', 'instrumental', 'size', 'chorus', 'other'):
+            if opts.get(cls, True):
+                sig.add((cls, kw))
+            else:
+                content.append(_dnorm(inner))
+        elif cls == 'source':
+            if not opts.get('drop_source', True):
+                content.append(_dnorm(inner))
+        elif cls == 'alias':
+            if opts.get('merge_alias', True):
+                alias.append(_dnorm(inner))
+            else:
+                content.append(_dnorm(inner))
+        else:
+            content.append(_dnorm(inner))
+    base = DUP_BR.sub(' ', t)
+    if opts.get('merge_alias', True):
+        for a in alias:
+            if a and a in base:                                   # 括号里的译名已在主体里
+                pass
+    def key(x):
+        x = re.sub(r'[\-–—_\.,!?\'"`~:;；、·/\\|]+', '', x)
+        return re.sub(r'\s+', '', x)
+    bk = key(base)
+    d = set()
+    for x in re.findall(r'\d+', t):
+        d.add('n:' + x)
+    for m in _ROMAN.finditer(t):
+        if m.group(0):
+            d.add('r:' + m.group(0))
+    d |= {'c:' + x for x in _CNUM.findall(t)}
+    for a, b in _GKEY.findall(t):
+        d.add('k:' + a + b)
+    d |= {'s:' + x for x in _GSYM.findall(t)}
+    for c in content:
+        if c:
+            d.add('b:' + key(c))
+    if not opts.get('merge_case', True):
+        d.add('x:' + t)
+    return {'base': bk, 'sig': frozenset(sig), 'disc': frozenset(d)}
+
+
+def _split_artist(arr):
+    """按歌手把同一个标题桶拆开：翻唱/异曲同名不应互相牵连"""
+    known = [r for r in arr if r['atoks']]
+    unknown = [r for r in arr if not r['atoks']]
+    if not known:
+        return [arr]
+    out = []
+    for r in known:
+        placed = False
+        for g in out:
+            if g[0]['atoks'] & r['atoks']:
+                g.append(r); placed = True; break
+        if not placed:
+            out.append([r])
+    if unknown:
+        out[-1].extend(unknown)
+    return out
+
+
+def _cluster_dur(arr, tol=2.0):
+    """按时长聚：同组内允许 ±2s 或 2%（两版母带常有 1~3s 差）"""
+    out = []
+    for r in sorted(arr, key=lambda x: x['dur'] or 0):
+        placed = False
+        for g in out:
+            ref = g[0]['dur'] or 0
+            if ref and r['dur'] and abs(r['dur'] - ref) <= max(tol, ref * 0.02):
+                g.append(r); placed = True; break
+        if not placed:
+            out.append([r])
+    return out
+
+
+def find_duplicates(root, opts=None):
+    o = dict(DUP_OPTS_DEFAULT)
+    o.update({k: bool(v) for k, v in (opts or {}).items() if k in DUP_OPTS_DEFAULT})
+    c = load_cache(root)
+    if not c:
+        return {'error': '还没有索引，先扫描一次'}
+    recs, skipped = [], 0
+    for f in c['files']:
+        if f['size'] <= 0:
+            skipped += 1
+            continue
+        tag = f.get('tag') or {}
+        t = (tag.get('title') or '').strip()
+        from_name = False
+        if not t:
+            t = os.path.splitext(f['name'])[0]
+            t = re.sub(r'^\s*\d{1,3}\s*[\.\-_、:：]\s*', '', t)
+            from_name = True
+        p = _dup_parts(t, o)
+        if not p['base']:
+            continue
+        recs.append({
+            'rel': f['rel'], 'name': f['name'], 'dir': f['dir'], 'ext': f['ext'],
+            'size': f['size'], 'title': t, 'from_name': from_name,
+            'artist': (tag.get('artist') or '').strip(),
+            'album': (tag.get('album') or '').strip(),
+            'dur': tag.get('dur') or 0,
+            'base': p['base'], 'sig': p['sig'], 'disc': p['disc'],
+            'orig': 0 if p['sig'] else 1,
+            'atoks': (_art_tokens(tag.get('artist') or '') if o['merge_artist']
+                      else (frozenset([_dnorm(tag.get('artist'))]) if tag.get('artist') else frozenset())),
+        })
+
+    buckets = {}
+    for r in recs:
+        buckets.setdefault((r['base'], r['disc']), []).append(r)
+
+    ext_rank = {'.dsf': 5, '.dff': 5, '.flac': 4, '.wav': 3, '.ape': 3, '.m4a': 2, '.mp3': 1}
+    def better(a, b):
+        if a.get('orig', 0) != b.get('orig', 0):
+            return a if a.get('orig', 0) > b.get('orig', 0) else b
+        ra, rb = ext_rank.get('.' + a['ext'].lower(), 0), ext_rank.get('.' + b['ext'].lower(), 0)
+        if ra != rb:
+            return a if ra > rb else b
+        if (a['dur'] or 0) != (b['dur'] or 0):
+            return a if (a['dur'] or 0) > (b['dur'] or 0) else b
+        return a if a['size'] > b['size'] else b
+
+    def item_of(r):
+        return {k: r[k] for k in ('rel', 'name', 'dir', 'ext', 'size', 'title', 'artist',
+                                  'album', 'dur', 'from_name', 'orig')}
+
+    groups, seen = [], set()
+
+    def emit(prefix, tier, why, arr):
+        key = (prefix,) + tuple(sorted(r['rel'] for r in arr))
+        if key in seen:
+            return
+        seen.add(key)
+        groups.append({'tier': tier, 'reason': why, 'items': [item_of(r) for r in arr]})
+
+    def tier_of(arr):
+        toks = [r['atoks'] for r in arr if r['atoks']]
+        if not toks:
+            return 'confirm', '同名同长（无歌手标签）'
+        common = set.intersection(*[set(t) for t in toks])
+        if common:
+            return 'confirm', '同名同长同歌手'
+        if len(toks) < len(arr):
+            return 'confirm', '同名同长（部分无歌手）'
+        return ('suspect', '同名同长·歌手不同') if o['diff_artist'] else (None, '')
+
+    for _, items in buckets.items():
+        if len(items) < 2:
+            continue
+        bysig = {}
+        for it in items:
+            bysig.setdefault(it['sig'], []).append(it)
+        reps, reasons = [], []
+        for sig, arr in bysig.items():
+            # 同一时长桶：先看是不是同一歌手
+            for g in _cluster_dur(arr):
+                if len(g) < 2:
+                    continue
+                parts = _split_artist(g)
+                if len(parts) == 1:
+                    emit('c', 'confirm', tier_of(g)[1] or '同名同长', g)
+                    continue
+                for part in parts:
+                    if len(part) >= 2:
+                        emit('c', 'confirm', '同名同长同歌手', part)
+                if o['diff_artist']:
+                    emit('s', 'suspect', '同名同长·歌手不同',
+                         [max(part, key=lambda x: x['size']) for part in parts])
+            # 同一歌手、同一版本但时长不同 → 版本
+            if o['same_artist_diff_dur']:
+                for acl in _split_artist(arr):
+                    dg = _cluster_dur(acl)
+                    if len(dg) > 1:
+                        emit('v', 'version', '同名·时长不同',
+                             [max(g, key=lambda x: x['size']) for g in dg])
+            reps.append(max(arr, key=lambda x: x['size']))
+            for cls, kw in sig:
+                if kw:
+                    reasons.append(kw)
+        if len(bysig) > 1:
+            emit('m', 'version', '版本：' + (' / '.join(sorted(set(reasons))) or '多版本'), reps)
+
+    order = {'confirm': 0, 'version': 1, 'suspect': 2}
+    groups.sort(key=lambda g: (order.get(g['tier'], 3), -len(g['items']), -sum(i['size'] for i in g['items'])))
+    for g in groups:
+        keep = g['items'][0]
+        for it in g['items']:
+            keep = better(keep, it)
+        g['keep'] = keep['rel']
+        origs = [i for i in g['items'] if i.get('orig')]
+        g['title'] = (origs[0] if origs else g['items'][0])['title']
+        g['saved'] = sum(i['size'] for i in g['items']) - keep['size']
+    stat = {
+        'files': len(recs), 'groups': len(groups),
+        'confirm': sum(1 for g in groups if g['tier'] == 'confirm'),
+        'version': sum(1 for g in groups if g['tier'] == 'version'),
+        'suspect': sum(1 for g in groups if g['tier'] == 'suspect'),
+        'dup_files': sum(len(g['items']) - 1 for g in groups),
+        'saved': sum(g['saved'] for g in groups),
+        'skipped': skipped,
+    }
+    return {'groups': groups, 'stat': stat, 'opts': o}
+
+
+def move_dupes(root, rels, dest='_dupes_review'):
+    base = os.path.abspath(root)
+    moved, errs = [], []
+    for rel in rels or []:
+        src = os.path.join(base, rel.replace('/', os.sep))
+        if not os.path.isfile(src):
+            errs.append({'rel': rel, 'err': '文件不存在'})
+            continue
+        dst = os.path.join(base, dest, rel.replace('/', os.sep))
+        stem, ext = os.path.splitext(dst)
+        n = 1
+        while os.path.exists(dst):
+            dst = '%s(%d)%s' % (stem, n, ext)
+            n += 1
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.move(src, dst)
+            moved.append(rel)
+        except OSError as e:
+            errs.append({'rel': rel, 'err': str(e)})
+    if moved:
+        c = load_cache(root)
+        if c:
+            gone = set(moved)
+            c['files'] = [f for f in c['files'] if f['rel'] not in gone]
+            save_cache(root, c['files'], bad=c.get('bad', 0))
+    return {'moved': moved, 'errors': errs, 'dest': dest}
+
+
 class Handler(BaseHTTPRequestHandler):
+
     server_version = 'M3UTool/1.0'
 
     def log_message(self, fmt, *args):
@@ -1119,6 +1448,18 @@ class Handler(BaseHTTPRequestHandler):
                 return {'ok': True}
             except Exception as e:
                 return {'error': str(e)}
+
+        if path == '/api/dupes':
+            return find_duplicates(d.get('root') or '', d.get('opts') or {})
+
+        if path == '/api/dupes_move':
+            root = os.path.abspath(d.get('root') or '')
+            if not root or not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            rels = [str(x) for x in (d.get('rels') or []) if x]
+            if not rels:
+                return {'error': '没勾选文件'}
+            return move_dupes(root, rels, d.get('dest') or '_dupes_review')
 
         if path == '/api/find_m3u':
             root = d.get('root') or ''
@@ -1293,6 +1634,35 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 .hint{color:#6f7891;font-size:11px;padding:0 10px 8px}
 .ver{font-size:11px;color:#6f7891;font-weight:400;margin-left:2px}
 .kbd{background:#262b36;padding:0 4px;border-radius:3px;border:1px solid #333a4a;font-size:11px}
+
+.dgroup{border:1px solid var(--line);border-radius:8px;margin:8px 0;background:#171b23;overflow:hidden}
+.dghead{display:flex;align-items:center;gap:8px;padding:8px 10px;background:#1b2029;border-bottom:1px solid var(--line);cursor:pointer}
+.dgtitle{font-weight:600;color:#e6ecf7;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:380px}
+.dgnote{color:#7f8aa3;font-size:11px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chip{font-size:10px;padding:2px 7px;border-radius:9px;flex:none;font-weight:600}
+.chip.confirm{background:#173d28;color:#6ee7a0;border:1px solid #235c3c}
+.chip.version{background:#3b3217;color:#e8c46a;border:1px solid #6a5a24}
+.chip.suspect{background:#3a2136;color:#e79ad4;border:1px solid #6b3a60}
+.dbody{display:none;padding:4px 0}
+.dgroup.open .dbody{display:block}
+.ditem{display:flex;align-items:center;gap:8px;padding:5px 10px;font-size:12px;border-top:1px solid #1d222c}
+.ditem:first-child{border-top:0}
+.ditem .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#cfd8e8}
+.ditem .ar{width:150px;color:#8e9ab3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}
+.ditem .me{width:78px;color:#7f8aa3;text-align:right;flex:none}
+.ditem .sz{width:64px;color:#6f7891;text-align:right;flex:none}
+.ditem .ex{width:36px;color:#6f7891;flex:none}
+.ditem .dr{width:130px;color:#5f6a80;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}
+.ditem.keep{background:#16281f}
+.keepbadge{font-size:10px;color:#6ee7a0;border:1px solid #235c3c;border-radius:8px;padding:0 6px;flex:none}
+.dopts{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:2px 16px;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--panel)}
+.dopts label{font-size:12px;color:#a9b4cc;display:flex;align-items:flex-start;gap:6px;line-height:1.45;padding:2px 0}
+.dopts label input{margin-top:2px}
+.dopts label input{accent-color:#4c8dff}
+.dopts .lock{color:#6f7891}
+.dbar{display:flex;align-items:center;gap:8px;padding:6px 12px;border-bottom:1px solid var(--line);background:#141821}
+.danger{background:#5a2230;border:1px solid #8d3546;color:#ffd6dc;padding:6px 12px;border-radius:6px;cursor:pointer}
+.danger:disabled{opacity:.4;cursor:not-allowed}
 </style></head><body>
 
 <header>
@@ -1312,6 +1682,7 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 <div class="tabs">
   <div class="tab on" data-p="p1">① 生成播放列表</div>
   <div class="tab" data-p="p2">② 修复已有 m3u（改盘符）</div>
+  <div class="tab" data-p="p3">③ 查重复</div>
 </div>
 
 <div class="wrap">
@@ -1423,6 +1794,40 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
       <button class="pri" onclick="rewrite(false)">执行</button>
     </div>
     <pre id="rpv">预览区：勾选文件后点「预览改动」，会显示改写前后的前几行。</pre>
+  </div>
+
+  <!-- ================= 页3 查重复 ================= -->
+  <div class="page" id="p3">
+    <div class="dopts" id="dopts">
+      <label><input type="checkbox" data-opt="diff_artist"> 歌手不同也算疑似（同名同长）</label>
+      <label><input type="checkbox" data-opt="same_artist_diff_dur" checked> 同歌手同名·时长不同 → 版本</label>
+      <label><input type="checkbox" data-opt="remaster" checked> remaster / 重制 → 版本</label>
+      <label><input type="checkbox" data-opt="offvocal" checked> Off Vocal / No Lead / アカペラ / 卡拉OK → 版本</label>
+      <label><input type="checkbox" data-opt="instrumental" checked> Instrumental（单独一项）→ 版本</label>
+      <label><input type="checkbox" data-opt="size" checked> TV / Anime / Game Size → 版本</label>
+      <label><input type="checkbox" data-opt="chorus" checked> 合唱 / 独唱 / ソロ / デュエット → 版本</label>
+      <label><input type="checkbox" data-opt="other" checked> 其它版本（ver./mix/live/acoustic…）→ 版本</label>
+      <label><input type="checkbox" data-opt="merge_alias" checked> 括号里是译名 → 当作同一首</label>
+      <label><input type="checkbox" data-opt="drop_source" checked> 括号里是来源说明 → 当噪音</label>
+      <label><input type="checkbox" data-opt="merge_case" checked> 大小写/标点/全半角差异 → 视为同名</label>
+      <label><input type="checkbox" data-opt="merge_artist" checked> 歌手多值/译名 → 视为同一歌手</label>
+      <label class="lock"><input type="checkbox" checked disabled> 数字/罗马数字/调性/符号不同 → 永不合并</label>
+    </div>
+    <div class="dbar">
+      <button class="pri" id="dgo" onclick="dupFind()">开始查找</button>
+      <span id="dstat" class="tag">未查找</span>
+      <span style="flex:1"></span>
+      <select id="dtier" onchange="dupRender()">
+        <option value="all">全部</option>
+        <option value="confirm">只看确认重复</option>
+        <option value="version">只看版本</option>
+        <option value="suspect">只看疑似</option>
+      </select>
+      <button class="ghost" onclick="dupSelectAll(true)">全选待移</button>
+      <button class="ghost" onclick="dupSelectAll(false)">全不选</button>
+      <button class="danger" id="dmove" onclick="dupMove()" disabled>移动勾选的到 _dupes_review</button>
+    </div>
+    <div class="list" id="dlist"><div class="empty">点「开始查找」，按上面的开关决定哪些算重复、哪些算版本</div></div>
   </div>
 </div>
 
@@ -1862,6 +2267,119 @@ $('#q').addEventListener('keydown', e => { if (e.key==='Enter') addChecked(); })
   applyState();
   if ($('#drv').value) loadIndex();
 })();
+
+// ---------------- 页3：查重复 ----------------
+let dupGroups = [], dupLimit = 60;
+
+function dupOpts(){
+  const o = {};
+  document.querySelectorAll('#dopts input[data-opt]').forEach(el => { o[el.dataset.opt] = el.checked; });
+  return o;
+}
+function tierName(t){ return t === 'confirm' ? '确认重复' : (t === 'version' ? '版本' : '疑似'); }
+
+async function dupFind(){
+  const root = $('#drv').value;
+  if (!root) return toast('先选卡根目录');
+  $('#dgo').disabled = true; $('#dstat').textContent = '查找中…';
+  try{
+    const j = await api('/api/dupes', {root, opts: dupOpts()});
+    if (j.error) return toast(j.error);
+    dupGroups = j.groups || [];
+    dupGroups.forEach(g => {
+      g.sel = new Set(g.tier === 'confirm' ? g.items.filter(i => i.rel !== g.keep).map(i => i.rel) : []);
+    });
+    dupLimit = 60;
+    const st = j.stat;
+    $('#dstat').textContent = `${st.groups} 组 · 确认 ${st.confirm} · 版本 ${st.version} · 疑似 ${st.suspect} · 可省 ${fmtSize(st.saved)}`;
+    dupRender();
+  } finally { $('#dgo').disabled = false; }
+}
+
+function dupFiltered(){
+  const t = $('#dtier').value;
+  return t === 'all' ? dupGroups : dupGroups.filter(g => g.tier === t);
+}
+
+function dupRender(){
+  const arr = dupFiltered(), box = $('#dlist');
+  if (!arr.length){ box.innerHTML = '<div class="empty">没有符合条件的组</div>'; dupBar(); return; }
+  const show = arr.slice(0, dupLimit);
+  box.innerHTML = show.map((g, i) => {
+    const gid = dupGroups.indexOf(g);
+    return `<div class="dgroup ${i < 2 ? 'open' : ''}">
+      <div class="dghead" onclick="this.parentNode.classList.toggle('open')">
+        <span class="chip ${g.tier}">${tierName(g.tier)}</span>
+        <span class="dgtitle">${esc(g.title || g.items[0].title)}</span>
+        <span class="dgnote">${esc(g.reason)} · ${g.items.length} 份 · ${g.tier === 'confirm' ? '可省 ' + fmtSize(g.saved) : '合计 ' + fmtSize(g.items.reduce((a, b) => a + b.size, 0))}</span>
+      </div>
+      <div class="dbody">
+        ${g.items.map(it => {
+          const isKeep = it.rel === g.keep, on = g.sel.has(it.rel);
+          return `<div class="ditem ${isKeep ? 'keep' : ''}">
+            <input type="checkbox" ${on ? 'checked' : ''} onchange="dupCheck(this,${gid})" data-rel="${esc(it.rel)}">
+            <span class="nm" title="${esc(it.rel)}">${esc(it.name)}</span>
+            <span class="ar" title="${esc(it.artist)}">${esc(it.artist || '—')}</span>
+            <span class="me">${it.dur ? mmss(it.dur) : '未知'}</span>
+            <span class="sz">${fmtSize(it.size)}</span>
+            <span class="ex">${esc(it.ext)}</span>
+            <span class="dr" title="${esc(it.dir)}">${esc(it.dir || '—')}</span>
+            ${isKeep && g.tier !== 'suspect' ? '<span class="keepbadge">保留</span>' : ''}
+          </div>`;
+        }).join('')}
+      </div>
+    </div>`;
+  }).join('') + (arr.length > dupLimit
+    ? `<div class="empty"><button onclick="dupLimit+=80;dupRender()">显示更多（还有 ${arr.length - dupLimit} 组）</button></div>` : '');
+  dupBar();
+}
+
+function dupCheck(el, gid){
+  const g = dupGroups[gid];
+  if (!g) return;
+  el.checked ? g.sel.add(el.dataset.rel) : g.sel.delete(el.dataset.rel);
+  dupBar();
+}
+
+function dupAll(rel){
+  let n = 0, sz = 0;
+  dupGroups.forEach(g => g.sel.forEach(r => {
+    n++;
+    const it = g.items.find(x => x.rel === r);
+    if (it) sz += it.size;
+  }));
+  return {n, sz};
+}
+
+function dupBar(){
+  const {n, sz} = dupAll();
+  const b = $('#dmove');
+  b.disabled = !n;
+  b.textContent = n ? `移动勾选的 ${n} 首（${fmtSize(sz)}）到 _dupes_review` : '移动勾选的到 _dupes_review';
+}
+
+function dupSelectAll(on){
+  dupGroups.forEach(g => {
+    g.sel = new Set();
+    if (on) g.items.forEach(i => { if (i.rel !== g.keep) g.sel.add(i.rel); });
+  });
+  dupRender();
+}
+
+async function dupMove(){
+  const rels = [];
+  dupGroups.forEach(g => g.sel.forEach(r => rels.push(r)));
+  if (!rels.length) return toast('没有勾选要移动的文件');
+  if (!confirm(`把 ${rels.length} 个文件移动到卡上 _dupes_review\\（保留原目录结构，不会删除）？\n\n移动后这些文件会从列表里消失，播放器也不会再看到它们。`)) return;
+  $('#dmove').disabled = true;
+  try{
+    const j = await api('/api/dupes_move', {root: $('#drv').value, rels});
+    if (j.error) return toast(j.error);
+    toast(`已移动 ${j.moved.length} 首 → ${j.dest}\\` + (j.errors.length ? `，${j.errors.length} 个失败` : ''));
+    await loadIndex();
+    await dupFind();
+  } finally { dupBar(); }
+}
 </script></body></html>
 """
 

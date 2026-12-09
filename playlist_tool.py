@@ -26,7 +26,7 @@ PORT = 8765
 HERE = (os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)
         else os.path.dirname(os.path.abspath(__file__)))
 CACHE_DIR = os.path.join(HERE, 'cache')
-APP_VERSION = '1.1.1'
+APP_VERSION = '1.2.0'
 TAG_WORKERS = int(os.environ.get('M3U_WORKERS') or 8)
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -1360,9 +1360,52 @@ def find_duplicates(root, opts=None):
     return {'groups': groups, 'stat': stat, 'opts': o}
 
 
-def move_dupes(root, rels, dest='_dupes_review'):
+REVIEW_DIR = '_dupes_review'
+
+
+def _manifest_path(root):
+    return os.path.join(os.path.abspath(root), REVIEW_DIR, '_manifest.json')
+
+
+def _load_manifest(root):
+    try:
+        with open(_manifest_path(root), encoding='utf-8') as f:
+            j = json.load(f)
+        return j if isinstance(j, list) else []
+    except Exception:
+        return []
+
+
+def _save_manifest(root, items):
+    p = _manifest_path(root)
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(items, f, ensure_ascii=False)
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _review_files(root):
+    """复核区里所有音频文件（相对卡根的路径，用 / 分隔）"""
+    base = os.path.abspath(root)
+    rd = os.path.join(base, REVIEW_DIR)
+    out = []
+    for dp, dn, fn in os.walk(rd):
+        for f in fn:
+            if f == '_manifest.json' or os.path.splitext(f)[1].lower() not in AUDIO_EXTS:
+                continue
+            full = os.path.join(dp, f)
+            out.append(os.path.relpath(full, base).replace(os.sep, '/'))
+    return out
+
+
+def move_dupes(root, rels, dest=REVIEW_DIR):
     base = os.path.abspath(root)
     moved, errs = [], []
+    man = _load_manifest(root)
     for rel in rels or []:
         src = os.path.join(base, rel.replace('/', os.sep))
         if not os.path.isfile(src):
@@ -1375,18 +1418,114 @@ def move_dupes(root, rels, dest='_dupes_review'):
             dst = '%s(%d)%s' % (stem, n, ext)
             n += 1
         try:
+            size = os.path.getsize(src)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.move(src, dst)
             moved.append(rel)
+            man.append({'rel': rel,
+                        'dest': os.path.relpath(dst, base).replace(os.sep, '/'),
+                        'size': size, 'ts': int(time.time())})
         except OSError as e:
             errs.append({'rel': rel, 'err': str(e)})
     if moved:
+        _save_manifest(root, man)
         c = load_cache(root)
         if c:
             gone = set(moved)
             c['files'] = [f for f in c['files'] if f['rel'] not in gone]
             save_cache(root, c['files'], bad=c.get('bad', 0))
     return {'moved': moved, 'errors': errs, 'dest': dest}
+
+
+def review_stat(root):
+    files = _review_files(root)
+    total = 0
+    base = os.path.abspath(root)
+    for rel in files:
+        try:
+            total += os.path.getsize(os.path.join(base, rel.replace('/', os.sep)))
+        except OSError:
+            pass
+    return {'count': len(files), 'size': total, 'dir': REVIEW_DIR}
+
+
+def restore_dupes(root, dests=None):
+    """把复核区里的文件按原路径搬回去；目标已存在则不覆盖，列为冲突"""
+    base = os.path.abspath(root)
+    man = _load_manifest(root)
+    by_dest = {m.get('dest'): m for m in man if m.get('dest')}
+    todo = [d for d in (dests or []) if d] or _review_files(root)
+    restored, conflicts, missing = [], [], []
+    done_dest = set()
+    for dest in todo:
+        src = os.path.join(base, dest.replace('/', os.sep))
+        if not os.path.isfile(src):
+            missing.append(dest)
+            continue
+        rel = (by_dest.get(dest) or {}).get('rel')
+        if not rel:
+            rel = dest[len(REVIEW_DIR) + 1:] if dest.startswith(REVIEW_DIR + '/') else dest
+        target = os.path.join(base, rel.replace('/', os.sep))
+        if os.path.exists(target):
+            conflicts.append({'dest': dest, 'rel': rel, 'err': '原位置已有文件，未覆盖'})
+            continue
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.move(src, target)
+            restored.append(rel)
+            done_dest.add(dest)
+        except OSError as e:
+            conflicts.append({'dest': dest, 'rel': rel, 'err': str(e)})
+    # 清理清单与空目录
+    if restored:
+        left = [m for m in man if m.get('dest') not in done_dest]
+        if left:
+            _save_manifest(root, left)
+        else:
+            try:
+                os.remove(_manifest_path(root))
+            except OSError:
+                pass
+        rd = os.path.join(base, REVIEW_DIR)
+        stuck = []
+        for _ in range(4):                 # Windows 偶尔会短暂占用目录，重试几次
+            stuck = []
+            for dp, dn, fn in os.walk(rd, topdown=False):
+                if dp == rd:
+                    continue
+                try:
+                    os.rmdir(dp)           # 只删空目录
+                except OSError as e:
+                    stuck.append((os.path.relpath(dp, base), e.strerror))
+            if not stuck:
+                break
+            time.sleep(0.25)
+        try:
+            os.rmdir(rd)
+        except OSError as e:
+            if stuck:
+                stuck.append(('_dupes_review', e.strerror))
+        # 回填索引：重新读这些文件的标签，不整盘重扫
+        c = load_cache(root)
+        if c:
+            have = {f['rel'] for f in c['files']}
+            add = []
+            for rel in restored:
+                if rel in have:
+                    continue
+                full = os.path.join(base, rel.replace('/', os.sep))
+                try:
+                    tag = read_tags(full)
+                except Exception:
+                    tag = {}
+                add.append({'rel': rel, 'name': os.path.basename(rel),
+                            'dir': os.path.dirname(rel), 'size': os.path.getsize(full),
+                            'ext': os.path.splitext(rel)[1][1:].lower(), 'tag': tag})
+            c['files'] = c['files'] + add
+            _sort_files(c['files'])
+            save_cache(root, c['files'], bad=c.get('bad', 0))
+    return {'restored': restored, 'conflicts': conflicts, 'missing': missing,
+            'left': len(_review_files(root)), 'stuck': stuck if restored else []}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1488,6 +1627,18 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == '/api/dupes':
             return find_duplicates(d.get('root') or '', d.get('opts') or {})
+
+        if path == '/api/dupes_review':
+            root = os.path.abspath(d.get('root') or '')
+            if not root or not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            return review_stat(root)
+
+        if path == '/api/dupes_restore':
+            root = os.path.abspath(d.get('root') or '')
+            if not root or not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            return restore_dupes(root, d.get('dests') or None)
 
         if path == '/api/dupes_move':
             root = os.path.abspath(d.get('root') or '')
@@ -1698,7 +1849,9 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 .dopts label input{margin-top:2px}
 .dopts label input{accent-color:#4c8dff}
 .dopts .lock{color:#6f7891}
-.dbar{display:flex;align-items:center;gap:8px;padding:6px 12px;border-bottom:1px solid var(--line);background:#141821}
+.dbar{display:flex;align-items:center;gap:8px;padding:6px 12px;border-bottom:1px solid var(--line);background:#141821;flex-wrap:wrap}
+.dbar #dstat{white-space:nowrap;flex:none}
+.dbar #dmove,.dbar #drestore{white-space:nowrap}
 .danger{background:#5a2230;border:1px solid #8d3546;color:#ffd6dc;padding:6px 12px;border-radius:6px;cursor:pointer}
 .danger:disabled{opacity:.4;cursor:not-allowed}
 </style></head><body>
@@ -1863,7 +2016,8 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
       </select>
       <button class="ghost" onclick="dupSelectAll(true)">全选待移</button>
       <button class="ghost" onclick="dupSelectAll(false)">全不选</button>
-      <button class="danger" id="dmove" onclick="dupMove()" disabled>移动勾选的到 _dupes_review</button>
+      <button class="ghost" id="drestore" onclick="dupRestore()" disabled>一键恢复（复核区为空）</button>
+      <button class="danger" id="dmove" onclick="dupMove()" disabled title="移到卡上 _dupes_review，保留原目录结构，不删除">移动勾选的</button>
     </div>
     <div class="list" id="dlist"><div class="empty">点「开始查找」，按上面的开关决定哪些算重复、哪些算版本</div></div>
   </div>
@@ -1878,7 +2032,7 @@ let plCursor = -1;
 
 function toast(msg, ms=3200){ const t=$('#toast'); t.textContent=msg; t.classList.add('on');
   clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('on'), ms); }
-const fmtSize = b => b>1048576 ? (b/1048576).toFixed(1)+'M' : (b>1024 ? Math.round(b/1024)+'K' : b+'B');
+const fmtSize = b => b >= 1073741824 ? (b/1073741824).toFixed(1)+'G' : (b>1048576 ? (b/1048576).toFixed(1)+'M' : (b>1024 ? Math.round(b/1024)+'K' : b+'B'));
 window.onerror = (m,s,l,c,e) => toast('脚本错误：'+m+'（行 '+l+'）', 8000);
 window.onunhandledrejection = e => toast('请求失败：'+(e.reason && e.reason.message || e.reason), 8000);
 
@@ -2316,6 +2470,41 @@ function dupOpts(){
 }
 function tierName(t){ return t === 'confirm' ? '确认重复' : (t === 'version' ? '版本' : '疑似'); }
 
+
+async function dupReviewStat(){
+  const root = $('#drv').value;
+  const b = $('#drestore');
+  if (!root){ if (b){ b.disabled = true; b.textContent = '一键恢复（未选卡）'; } return {count: 0, size: 0}; }
+  try{
+    const j = await api('/api/dupes_review', {root});
+    if (j.error) return {count: 0, size: 0};
+    if (b){
+      b.disabled = !j.count;
+      b.textContent = j.count ? `一键恢复（${j.count} 首 / ${fmtSize(j.size)}）` : '一键恢复（复核区为空）';
+      b.title = j.count ? '把 _dupes_review 里的文件按原路径搬回去' : '';
+    }
+    return j;
+  }catch(e){ return {count: 0, size: 0}; }
+}
+
+async function dupRestore(){
+  const st = await dupReviewStat();
+  if (!st.count) return toast('复核区是空的');
+  if (!confirm(`把 _dupes_review 里的 ${st.count} 个文件（${fmtSize(st.size)}）按原路径搬回去？\n\n原位置已经有文件的不覆盖，会留在复核区并提示。`)) return;
+  $('#drestore').disabled = true;
+  try{
+    const j = await api('/api/dupes_restore', {root: $('#drv').value});
+    if (j.error) return toast(j.error);
+    toast(`已恢复 ${j.restored.length} 首` +
+      (j.conflicts.length ? `，${j.conflicts.length} 个因原位置已有文件被跳过` : '') +
+      (j.left ? `，复核区还剩 ${j.left} 首` : '，复核区已清空') +
+      (j.stuck && j.stuck.length ? `（${j.stuck.length} 个空目录没删掉，不影响文件）` : ''), 6000);
+    await loadIndex();
+    await dupFind();
+    await dupReviewStat();
+  } finally { dupBar(); }
+}
+
 async function dupFind(){
   const root = $('#drv').value;
   if (!root) return toast('先选卡根目录');
@@ -2329,8 +2518,9 @@ async function dupFind(){
     });
     dupLimit = 60;
     const st = j.stat;
-    $('#dstat').textContent = `${st.groups} 组 · 确认 ${st.confirm} · 版本 ${st.version} · 疑似 ${st.suspect} · 可省 ${fmtSize(st.saved)}`;
+    $('#dstat').textContent = `${st.groups} 组 · 确认 ${st.confirm} · 版本 ${st.version}${st.suspect ? ' · 疑似 ' + st.suspect : ''} · 可省 ${fmtSize(st.saved)}`;
     dupRender();
+    dupReviewStat();
   } finally { $('#dgo').disabled = false; }
 }
 
@@ -2394,7 +2584,7 @@ function dupBar(){
   const {n, sz} = dupAll();
   const b = $('#dmove');
   b.disabled = !n;
-  b.textContent = n ? `移动勾选的 ${n} 首（${fmtSize(sz)}）到 _dupes_review` : '移动勾选的到 _dupes_review';
+  b.textContent = n ? `移动 ${n} 首（${fmtSize(sz)}）` : '移动勾选的';
 }
 
 function dupSelectAll(on){
@@ -2417,6 +2607,7 @@ async function dupMove(){
     toast(`已移动 ${j.moved.length} 首 → ${j.dest}\\` + (j.errors.length ? `，${j.errors.length} 个失败` : ''));
     await loadIndex();
     await dupFind();
+    await dupReviewStat();
   } finally { dupBar(); }
 }
 </script></body></html>

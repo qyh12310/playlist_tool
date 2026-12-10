@@ -1,0 +1,169 @@
+# -*- coding: utf-8 -*-
+"""基础工具：自然排序、盘符与卷序列号、索引缓存、文本读写、系统对话框。"""
+import ctypes
+import hashlib
+import json
+import os
+import re
+import subprocess
+import time
+
+from config import CACHE_DIR
+
+_NUM_RE = re.compile(r'(\d+)')
+
+# ---------------------------------------------------------------- 基础工具
+def natural_key(s):
+    return [(0, int(t)) if t.isdigit() else (1, t.lower()) for t in _NUM_RE.split(s)]
+
+
+def list_drives():
+    out = []
+    try:
+        bits = ctypes.windll.kernel32.GetLogicalDrives()
+    except Exception:
+        bits = 0
+    type_map = {1: '无效', 2: '可移动磁盘', 3: '本地磁盘', 4: '网络驱动器', 5: '光驱', 6: 'RAM 磁盘'}
+    for i in range(26):
+        if not (bits >> i & 1):
+            continue
+        root = '%s:\\' % chr(65 + i)
+        try:
+            dt = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(root))
+        except Exception:
+            dt = 0
+        label = ''
+        serial = 0
+        try:
+            vol = ctypes.create_unicode_buffer(261)
+            fs = ctypes.create_unicode_buffer(261)
+            sn = ctypes.c_uint(0)
+            ok = ctypes.windll.kernel32.GetVolumeInformationW(
+                ctypes.c_wchar_p(root), vol, 256, ctypes.byref(sn), None, None, fs, 256)
+            label = vol.value or ''
+            if ok:
+                serial = sn.value
+        except Exception:
+            pass
+        free = total = 0
+        if dt in (2, 3, 6):
+            try:
+                import shutil
+                total, _used, free = shutil.disk_usage(root)
+            except Exception:
+                pass
+        out.append({
+            'letter': '%s:' % chr(65 + i), 'root': root,
+            'type': type_map.get(dt, '未知'), 'label': label,
+            'serial': '%08X' % serial if serial else '',
+            'free_gb': round(free / (1024 ** 3), 1) if free else 0,
+            'total_gb': round(total / (1024 ** 3), 1) if total else 0,
+        })
+    return out
+
+
+def volume_id(path):
+    """卷序列号随卡走、不随盘符变，用来认卡"""
+    try:
+        root = os.path.splitdrive(os.path.abspath(path))[0] + '\\'
+        sn = ctypes.c_uint(0)
+        fs = ctypes.create_unicode_buffer(261)
+        ok = ctypes.windll.kernel32.GetVolumeInformationW(
+            ctypes.c_wchar_p(root), None, 0, ctypes.byref(sn), None, None, fs, 256)
+        if ok and sn.value:
+            return 'V%08X' % sn.value
+    except Exception:
+        pass
+    return 'P' + hashlib.md5(os.path.normcase(os.path.abspath(path)).encode('utf-8')).hexdigest()[:12]
+
+
+def root_rel(root):
+    d, rest = os.path.splitdrive(os.path.abspath(root))
+    return rest.strip('\\/').replace('\\', '/')
+
+
+def cache_file(root):
+    vid = volume_id(root)
+    rel = root_rel(root)
+    key = vid if not rel else vid + '_' + hashlib.md5(os.path.normcase(rel).encode('utf-8')).hexdigest()[:8]
+    return os.path.join(CACHE_DIR, key + '.json')
+
+
+def load_cache(root):
+    p = cache_file(root)
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p, encoding='utf-8') as f:
+            j = json.load(f)
+        if not isinstance(j.get('files'), list):
+            return None
+        j['root'] = os.path.abspath(root)   # 盘符可能变了，以当前为准
+        return j
+    except Exception:
+        return None
+
+
+def save_cache(root, files, bad=0):
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        p = cache_file(root)
+        tmp = p + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump({'root': os.path.abspath(root), 'vol': volume_id(root),
+                       'ts': int(time.time()), 'bad': bad, 'files': files},
+                      f, ensure_ascii=False)
+        os.replace(tmp, p)
+        return p
+    except Exception:
+        return None
+
+
+def _sort_files(entries):
+    entries.sort(key=lambda f: (natural_key(f['dir']),
+                                natural_key((f.get('tag') or {}).get('title') or f['name'])))
+
+
+def norm_sep(path, sep):
+    p = path.replace('/', '\\')
+    return p if sep == '\\' else p.replace('\\', '/')
+
+
+def write_text(path, lines, encoding, crlf=True):
+    data = ('\r\n' if crlf else '\n').join(lines) + ('\r\n' if crlf else '\n')
+    with open(path, 'w', encoding=encoding, newline='') as f:
+        f.write(data)
+    return len(data.encode(encoding))
+
+
+def read_any(path):
+    """读取 m3u 文本，自动识别编码，返回 (行列表, 编码)"""
+    raw = open(path, 'rb').read()
+    for enc in ('utf-8-sig', 'utf-8', 'gb18030', 'cp932'):
+        try:
+            return raw.decode(enc).splitlines(), ('utf-8' if enc == 'utf-8-sig' else enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode('utf-8', 'replace').splitlines(), 'utf-8'
+
+
+def pick_folder(initial=''):
+    """调用系统原生「选择文件夹」对话框（PowerShell + WinForms）"""
+    ps = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        "$d=New-Object System.Windows.Forms.FolderBrowserDialog;"
+        "$d.Description='选择目录';"
+        "$d.ShowNewFolderButton=$true;"
+        + ("$d.SelectedPath='%s';" % initial.replace("'", "''") if initial else '')
+        + "if($d.ShowDialog() -eq 'OK'){[Console]::Write($d.SelectedPath)}"
+    )
+    try:
+        p = subprocess.run(
+            ['powershell', '-NoProfile', '-NonInteractive', '-STA', '-Command', ps],
+            capture_output=True, timeout=180,
+            creationflags=0x08000000)  # CREATE_NO_WINDOW
+        out = p.stdout.decode('utf-8', 'replace').strip()
+        return out if out and os.path.isdir(out) else ''
+    except Exception:
+        return ''

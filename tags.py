@@ -1,0 +1,592 @@
+# -*- coding: utf-8 -*-
+"""音频标签读取。只读文件头 / 尾部若干 KB，不解析音频数据，失败一律返回 {}。"""
+import os
+import re
+
+# ---------------------------------------------------------------- 标签读取
+# 只读文件头 / 尾部若干 KB，不解析音频数据。失败一律返回 {}，不影响扫描。
+def _readb(path, n, off=0):
+    with open(path, 'rb') as f:
+        if off:
+            f.seek(off)
+        return f.read(n)
+
+
+def _syncsafe(b):
+    return ((b[0] & 0x7f) << 21) | ((b[1] & 0x7f) << 14) | ((b[2] & 0x7f) << 7) | (b[3] & 0x7f)
+
+
+def _vorbis(body):
+    d = {}
+    try:
+        vl = int.from_bytes(body[:4], 'little')
+        q = 4 + vl
+        n = int.from_bytes(body[q:q + 4], 'little')
+        q += 4
+        for _ in range(min(n, 300)):
+            l = int.from_bytes(body[q:q + 4], 'little')
+            q += 4
+            if l <= 0 or q + l > len(body):
+                break
+            s = body[q:q + l].decode('utf-8', 'replace')
+            q += l
+            k, _, v = s.partition('=')
+            d[k.upper()] = v
+    except Exception:
+        pass
+    return d
+
+
+def _norm(v, out=None):
+    u = {str(k).upper(): (val or '') for k, val in (v or {}).items()}
+    out = out or {}
+    return {
+        'title': (u.get('TITLE') or out.get('title') or '').strip(),
+        'artist': (u.get('ARTIST') or u.get('ALBUMARTIST') or out.get('artist') or '').strip(),
+        'album': (u.get('ALBUM') or out.get('album') or '').strip(),
+        'track': (u.get('TRACKNUMBER') or u.get('TRACK') or out.get('track') or '').strip(),
+    }
+
+
+def _id3_text(b):
+    if not b:
+        return ''
+    enc, p = b[0], b[1:]
+    try:
+        if enc == 0:
+            s = _dec_legacy(p)      # 名义上是 latin-1，实际常是 GBK / Shift-JIS
+        elif enc == 1:
+            try:
+                s = p.decode('utf-16')
+            except UnicodeError:
+                s = p.decode('utf-16-le', 'replace')
+        elif enc == 2:
+            s = p.decode('utf-16-be', 'replace')
+        else:
+            s = p.decode('utf-8', 'replace')
+    except Exception:
+        s = ''
+    return s.strip('\x00 \t\r\n')
+
+
+_ID3MAP = {b'TIT2': 'title', b'TPE1': 'artist', b'TALB': 'album', b'TRCK': 'track',
+           b'TT2': 'title', b'TP1': 'artist', b'TAL': 'album', b'TRK': 'track'}
+
+
+def _parse_id3(buf, v2_ver=None):
+    """解析 ID3v2 缓冲（buf 从 'ID3' 开始）"""
+    if buf[:3] != b'ID3' or len(buf) < 10:
+        return {}
+    ver = v2_ver or buf[3]
+    size = _syncsafe(buf[6:10])
+    body = buf[10:10 + size]
+    hdr = 6 if ver == 2 else 10
+    out, q = {}, 0
+    while q + hdr <= len(body):
+        fid = body[q:q + 3] if ver == 2 else body[q:q + 4]
+        if not fid or fid[0] == 0:
+            break
+        if ver == 2:
+            flen = int.from_bytes(body[q + 3:q + 6], 'big')
+        else:
+            flen = _syncsafe(body[q + 4:q + 8]) if ver == 4 else int.from_bytes(body[q + 4:q + 8], 'big')
+        key = _ID3MAP.get(fid)
+        if flen <= 0 or q + hdr + flen > len(body):
+            break
+        if key:
+            out[key] = _id3_text(body[q + hdr:q + hdr + flen])
+        q += hdr + flen
+    return _norm(out)
+
+
+def _tags_flac(path):
+    """读 16KB 头解析；块链跨出缓冲区时按绝对偏移补读（大封面专辑必有）"""
+    with open(path, 'rb') as f:
+        base = 0                      # buf[0] 对应的文件绝对偏移
+        buf = f.read(16384)
+        id3 = {}
+        # 有些工具会把 ID3v2 贴在 FLAC 前面（不符合规范，但确实存在）
+        if buf[:3] == b'ID3' and len(buf) >= 10:
+            id3 = _parse_id3(buf)
+            skip = 10 + _syncsafe(buf[6:10]) + (10 if buf[5] & 0x10 else 0)
+            f.seek(skip)
+            base = skip
+            buf = f.read(16384)
+        if buf[:4] != b'fLaC':
+            return id3
+
+        def get(off, n):
+            """保证 buf 从 base 起连续覆盖 [off, off+n)，返回该区间字节"""
+            nonlocal buf, base
+            st = off - base
+            if st < 0 or st > len(buf):        # 前面的块太大，整段重定位
+                f.seek(off)
+                base, buf = off, f.read(max(n, 16384))
+                st = 0
+            if st + n > len(buf):              # 尾部不够，从 buf 末尾接着读
+                f.seek(base + len(buf))
+                buf += f.read(st + n - len(buf))
+            return buf[st:st + n]
+
+        off, out = 4, {}
+        for _ in range(64):
+            hdr = get(off, 4)
+            if len(hdr) < 4:
+                break
+            last, typ = hdr[0] & 0x80, hdr[0] & 0x7f
+            ln = int.from_bytes(hdr[1:4], 'big')
+            if typ == 0 and ln >= 18:
+                b = get(off + 4, ln)
+                if len(b) >= 18:
+                    sr = int.from_bytes(b[10:13], 'big') >> 4
+                    total = ((b[13] & 0x0f) << 32) | int.from_bytes(b[14:18], 'big')
+                    if sr and total:
+                        out['dur'] = round(total / sr)
+                if last:
+                    break
+                off += 4 + ln
+                continue
+            if typ == 4:
+                body = get(off + 4, ln)
+                r = _norm(_vorbis(body), out)
+                if not r.get('title') and id3.get('title'):
+                    r['title'] = id3['title']
+                if not r.get('artist') and id3.get('artist'):
+                    r['artist'] = id3['artist']
+                if 'dur' in out:
+                    r['dur'] = out['dur']
+                return r
+            off += 4 + ln
+            if last:
+                break
+        if id3:
+            r = _norm({k.upper(): v for k, v in id3.items() if v}, out)
+            if out.get('dur'):
+                r['dur'] = out['dur']
+            return r
+        return out
+
+
+# 键 = (版本组, layer 原始位)，layer: 1=III 2=II 3=I
+_MP3_BR = {
+    (1, 1): (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0),
+    (2, 1): (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0),
+    (1, 2): (0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0),
+    (2, 2): (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0),
+    (1, 3): (0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0),
+    (2, 3): (0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0),
+}
+_MP3_SR = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000), 0: (11025, 12000, 8000)}
+
+
+def _dec_legacy(b):
+    """ID3v1 没有编码声明：先 latin-1，出现乱码再试 GB18030 / Shift-JIS"""
+    raw = b.split(b'\x00')[0]
+    if not raw:
+        return ''
+    s = raw.decode('latin-1', 'replace').strip()
+    if not _mojibake(s):
+        return s
+    best, score = s, _cjk(s)
+    for enc in ('gb18030', 'shift_jis', 'cp1252'):
+        try:
+            t = raw.decode(enc).strip()
+        except UnicodeDecodeError:
+            continue
+        if _cjk(t) > score:
+            best, score = t, _cjk(t)
+    return best
+
+
+def _cjk(s):
+    """全角假名/汉字算正向分，半角片假名（通常是乱码迹象）算负分"""
+    n = sum(1 for c in s if '\u3040' <= c <= '\u30ff' or '\u4e00' <= c <= '\u9fff')
+    n -= sum(1 for c in s if '\uff61' <= c <= '\uff9f')
+    return n
+
+
+def _mojibake(s):
+    """粗略判断：latin-1 解出来的高位字符堆在一起通常是乱码"""
+    if not s:
+        return False
+    hi = sum(1 for c in s if '\u0080' <= c <= '\u00ff')
+    return hi >= 3 and _cjk(s) == 0
+
+
+def _mp3_frame(buf, start=0):
+    """扫出第一个合法 MPEG 帧头 -> (偏移, kbps, 采样率, 每帧样本, 帧长, 版本, 声道模式)"""
+    i, n = max(0, start), len(buf) - 4
+    while i < n:
+        if buf[i] == 0xFF and (buf[i + 1] & 0xE0) == 0xE0:
+            v = (buf[i + 1] >> 3) & 0x03          # 3=MPEG1 2=MPEG2 0=2.5
+            lay = (buf[i + 1] >> 1) & 0x03        # 1=LayerIII
+            if v != 1 and lay != 0:
+                h = int.from_bytes(buf[i:i + 4], 'big')
+                bri, sri = (h >> 12) & 0x0F, (h >> 10) & 0x03
+                if bri and sri != 3:
+                    key = (1 if v == 3 else 2, lay)
+                    br = _MP3_BR[key][bri]
+                    sr = _MP3_SR[v][sri]
+                    pad = (h >> 9) & 1
+                    if lay == 3:      # Layer I
+                        spf, flen = 384, (12 * br * 1000 // sr + pad) * 4
+                    elif lay == 2:    # Layer II
+                        spf, flen = 1152, 144 * br * 1000 // sr + pad
+                    else:             # Layer III
+                        spf = 1152 if v == 3 else 576
+                        flen = (144 if v == 3 else 72) * br * 1000 // sr + pad
+                    return i, br, sr, spf, flen, v, (h >> 6) & 3
+        i += 1
+    return None
+
+
+def _tags_mp3(path):
+    head = _readb(path, 400 * 1024)
+    out = _parse_id3(head)
+    if not out.get('title'):
+        try:
+            sz = os.path.getsize(path)
+            if sz > 128:
+                tail = _readb(path, 128, sz - 128)
+                if tail[:3] == b'TAG':
+                    v1 = {
+                        'title': _dec_legacy(tail[3:33]),
+                        'artist': _dec_legacy(tail[33:63]),
+                        'album': _dec_legacy(tail[63:93]),
+                    }
+                    out = _norm({k.upper(): v for k, v in v1.items() if v}, out)
+        except Exception:
+            pass
+    if not out.get('title') or _mojibake(out.get('title', '')):
+        try:
+            a = _tags_ape(path)
+            a.pop('dur', None)
+            if a.get('title') and (not out.get('title') or _mojibake(out.get('title', ''))):
+                out.update({k: v for k, v in a.items() if v})
+        except Exception:
+            pass
+
+    # 时长：优先 Xing/Info/VBRI 帧数，其次按首帧位率估算 CBR
+    try:
+        start = 0
+        if head[:3] == b'ID3' and len(head) >= 10:
+            start = 10 + _syncsafe(head[6:10]) + (10 if head[5] & 0x10 else 0)
+        # ID3 里可能塞了大封面（见过 748 KB 的），从标签之后单独读，别把帧头挤出去
+        audio = head[start:] if start + 256 * 1024 <= len(head) else _readb(path, 256 * 1024, start)
+        fr = _mp3_frame(audio, 0)
+        if fr:
+            off, br, sr, spf, flen, v, mode = fr
+            side = (17 if mode == 3 else 32) if v == 3 else (9 if mode == 3 else 17)
+            x = audio[off + 4 + side:off + 4 + side + 32]
+            frames = 0
+            if x[:4] in (b'Xing', b'Info') and int.from_bytes(x[4:8], 'big') & 1:
+                frames = int.from_bytes(x[8:12], 'big')
+            elif audio[off + 4 + 32:off + 4 + 36] == b'VBRI':
+                frames = int.from_bytes(audio[off + 4 + 36:off + 4 + 40], 'big')
+            if frames > 0:
+                out['dur'] = round(frames * spf / sr)
+            elif br:
+                sz = os.path.getsize(path) - start - off
+                try:
+                    if _readb(path, 3, os.path.getsize(path) - 128) == b'TAG':
+                        sz -= 128
+                except Exception:
+                    pass
+                out['dur'] = round(max(0, sz) * 8 / (br * 1000))
+    except Exception:
+        pass
+    return out
+
+
+def _tags_wav(path):
+    out = {}
+    try:
+        f = open(path, 'rb')
+    except OSError:
+        return {}
+    with f:
+        h = f.read(12)
+        if h[:4] != b'RIFF' or h[8:12] != b'WAVE':
+            return {}
+        brate, data = 0, 0
+        pos = 12
+        # 顺序走完整条块链：data 之后可能还有 id3 / LIST（抓轨工具常见）
+        for _ in range(64):
+            f.seek(pos)
+            h = f.read(8)
+            if len(h) < 8:
+                break
+            cid, ln = h[:4], int.from_bytes(h[4:8], 'little')
+            if cid == b'fmt ' and ln >= 16:
+                b = f.read(min(ln, 64))
+                if len(b) >= 16:
+                    ch = int.from_bytes(b[2:4], 'little')
+                    sr = int.from_bytes(b[4:8], 'little')
+                    brate = int.from_bytes(b[8:12], 'little')
+                    bits = int.from_bytes(b[14:16], 'little')
+                    if not brate and ch and sr and bits:
+                        brate = ch * sr * bits // 8
+            elif cid == b'data':
+                data = ln
+            elif cid in (b'id3 ', b'ID3 '):
+                t = _parse_id3(f.read(min(ln, 4 * 1024 * 1024)))
+                for k, v in t.items():
+                    if v and not out.get(k):
+                        out[k] = v
+            elif cid == b'LIST':
+                blob = f.read(min(ln, 65536))
+                if blob[:4] == b'INFO':
+                    q = 4
+                    while q + 8 <= len(blob):
+                        k, vl = blob[q:q + 4], int.from_bytes(blob[q + 4:q + 8], 'little')
+                        if vl <= 0:
+                            break
+                        val = blob[q + 8:q + 8 + vl].split(b'\x00')[0].decode('utf-8', 'replace').strip()
+                        k = k.decode('latin-1')
+                        if k == 'INAM' and val and not out.get('title'):
+                            out['title'] = val
+                        elif k == 'IART' and val and not out.get('artist'):
+                            out['artist'] = val
+                        elif k == 'IPRD' and val and not out.get('album'):
+                            out['album'] = val
+                        q += 8 + vl + (vl & 1)
+            if ln <= 0:
+                break
+            pos += 8 + ln + (ln & 1)
+        if brate:
+            sz = os.path.getsize(path)
+            if not data or data > sz:
+                data = max(0, sz - 44)
+            out['dur'] = round(data / brate)
+        return out
+
+
+def _tags_dsf(path):
+    with open(path, 'rb') as f:
+        h = f.read(92)
+        if h[:4] != b'DSD ':
+            return {}
+        out = {}
+        i = h.find(b'fmt ')
+        if i >= 0 and len(h) >= i + 44:
+            fs = int.from_bytes(h[i + 28:i + 32], 'little')
+            ns = int.from_bytes(h[i + 36:i + 44], 'little')
+            if fs and ns:
+                out['dur'] = round(ns / fs)
+        ptr = int.from_bytes(h[20:28], 'little')
+        if not ptr:
+            return out
+        f.seek(ptr)
+        t = _parse_id3(f.read(256 * 1024))
+        if out.get('dur'):
+            t['dur'] = out['dur']
+        return t
+
+
+def _tags_dff(path):
+    """DSDIFF：时长靠 DSD 数据块大小换算（1bit/采样），标签在尾部 ID3"""
+    out = {}
+    try:
+        sz = os.path.getsize(path)
+        with open(path, 'rb') as f:
+            h = f.read(16)
+            if h[:4] != b'FRM8':
+                return {}
+            pos, fs, ch, dsd, dst = 16, 0, 0, 0, False
+            for _ in range(24):
+                f.seek(pos)
+                c = f.read(12)
+                if len(c) < 12:
+                    break
+                cid, ln = c[:4], int.from_bytes(c[4:12], 'big')
+                if ln <= 0 or pos + 12 + ln > sz + 12:
+                    break
+                if cid == b'PROP':
+                    blob = f.read(min(ln, 4096))
+                    j = blob.find(b'FS  ')
+                    if j >= 0:
+                        fs = int.from_bytes(blob[j + 12:j + 16], 'big')
+                    j = blob.find(b'CHNL')
+                    if j >= 0:
+                        ch = int.from_bytes(blob[j + 12:j + 14], 'big')
+                    if blob.find(b'DST ') >= 0:
+                        dst = True
+                elif cid == b'DSD ':
+                    dsd = ln
+                    break
+                pos += 12 + ln + (ln & 1)
+            if fs and ch and dsd and not dst:
+                out['dur'] = round(dsd * 8 / ch / fs)
+    except OSError:
+        pass
+    n = min(512 * 1024, os.path.getsize(path))
+    tail = _readb(path, n, os.path.getsize(path) - n)
+    i = tail.rfind(b'ID3')
+    while i >= 0:
+        buf = tail[i:]
+        if len(buf) > 10 and buf[3] in (2, 3, 4) and buf[4] == 0:
+            t = _parse_id3(buf)
+            if t.get('title'):
+                if out.get('dur'):
+                    t['dur'] = out['dur']
+                return t
+        i = tail.rfind(b'ID3', 0, i)
+    return out
+
+
+def _tags_ogg(path):
+    b = _readb(path, 192 * 1024)
+    i = b.find(b'\x03vorbis')
+    if i < 0:
+        return {}
+    return _norm(_vorbis(b[i + 7:i + 7 + 120000]))
+
+
+def _tags_ape(path):
+    """Monkey's Audio：v3.98+ 的帧参数在 header[56:76]"""
+    out = {}
+    try:
+        with open(path, 'rb') as f:
+            h = f.read(76)
+        if h[:4] == b'MAC ' and len(h) >= 32:
+            ver = int.from_bytes(h[4:6], 'little')
+            if ver >= 3980 and len(h) >= 76:
+                bpf = int.from_bytes(h[56:60], 'little')
+                fin = int.from_bytes(h[60:64], 'little')
+                tf = int.from_bytes(h[64:68], 'little')
+                sr = int.from_bytes(h[72:76], 'little')
+            else:
+                sr = int.from_bytes(h[12:16], 'little')
+                tf = int.from_bytes(h[24:28], 'little')
+                fin = int.from_bytes(h[28:32], 'little')
+                lvl = int.from_bytes(h[6:8], 'little')
+                if ver >= 3950:
+                    bpf = 73728 * 4
+                elif ver >= 3900 or (ver >= 3800 and lvl == 4):
+                    bpf = 73728
+                else:
+                    bpf = 9216
+            if sr and tf > 0 and bpf > 0:
+                out['dur'] = round(((tf - 1) * bpf + fin) / sr)
+    except OSError:
+        pass
+
+    sz = os.path.getsize(path)
+    n = min(256 * 1024, sz)
+    b = _readb(path, n, sz - n)
+    i = b.rfind(b'APETAGEX')
+    if i < 0 or i + 32 > len(b):
+        return out
+    items = int.from_bytes(b[i + 12:i + 16], 'little')
+    q, d = i + 32, {}
+    for _ in range(min(items, 200)):
+        if q + 8 > len(b):
+            break
+        vl = int.from_bytes(b[q:q + 4], 'little')
+        q += 8
+        z = b.find(b'\x00', q, q + 255)
+        if z < 0:
+            break
+        k = b[q:z].decode('utf-8', 'replace').upper()
+        q = z + 1
+        d[k] = b[q:q + vl].decode('utf-8', 'replace')
+        q += vl
+    t = _norm(d)
+    if out.get('dur'):
+        t['dur'] = out['dur']
+    return t
+
+
+def _tags_mp4(path):
+    out = {}
+
+    def grab(moov):
+        if not out.get('dur'):
+            i = moov.find(b'mvhd')
+            if i >= 0:
+                try:
+                    if moov[i + 4] == 0:
+                        ts = int.from_bytes(moov[i + 16:i + 20], 'big')
+                        du = int.from_bytes(moov[i + 20:i + 24], 'big')
+                    else:
+                        ts = int.from_bytes(moov[i + 24:i + 28], 'big')
+                        du = int.from_bytes(moov[i + 28:i + 36], 'big')
+                    if ts and du:
+                        out['dur'] = round(du / ts)
+                except Exception:
+                    pass
+        for key, tag in (('title', b'\xa9nam'), ('artist', b'\xa9ART'), ('album', b'\xa9alb')):
+            if out.get(key):
+                continue
+            i = moov.find(tag)
+            if i < 0:
+                continue
+            p = moov.find(b'data', i, i + 512)
+            if p < 0:
+                continue
+            try:
+                sz = int.from_bytes(moov[p - 4:p], 'big')
+                pl = moov[p + 12:p - 4 + sz]
+                out[key] = (pl[2:].decode('utf-16', 'ignore') if pl[:2] == b'\xfe\xff'
+                            else pl.decode('utf-8', 'ignore')).strip('\x00')
+            except Exception:
+                continue
+
+    with open(path, 'rb') as f:
+        pos = 0
+        for _ in range(16):
+            f.seek(pos)
+            h = f.read(8)
+            if len(h) < 8:
+                break
+            size = int.from_bytes(h[:4], 'big')
+            typ = h[4:8]
+            if size < 8:
+                break
+            if typ == b'moov':
+                head = f.read(min(size - 8, 512 * 1024))
+                grab(head)
+                # 大封面（covr）常把 ©ART / ©alb 顶到 1MB 之外：先补读尾部，再全读兜底
+                if (not out.get('title') or not out.get('artist')
+                        or not out.get('album')) and size - 8 > len(head):
+                    tail = min(size - 8, 512 * 1024)
+                    f.seek(pos + 8 + (size - 8) - tail)
+                    grab(f.read(tail))
+                if (not out.get('title') or not out.get('artist')
+                        or not out.get('album')) and 8 < size <= 16 * 1024 * 1024:
+                    f.seek(pos + 8)
+                    grab(f.read(size - 8))
+                break
+            pos += size
+    return _norm({k.upper(): v for k, v in out.items()}) | (
+        {'dur': out['dur']} if out.get('dur') else {})
+
+
+def read_tags(path, strict=False):
+    """strict=True 时把 OSError（文件损坏/读不到）抛出去，便于统计坏文件"""
+    ext = os.path.splitext(path)[1].lower()
+    try:
+        if ext == '.flac':
+            return _tags_flac(path)
+        if ext in ('.mp3',):
+            return _tags_mp3(path)
+        if ext in ('.wav',):
+            return _tags_wav(path)
+        if ext in ('.aif', '.aiff'):
+            return _tags_mp3(path)
+        if ext in ('.m4a', '.mp4', '.m4b', '.alac'):
+            return _tags_mp4(path)
+        if ext in ('.ogg', '.opus'):
+            return _tags_ogg(path)
+        if ext == '.dsf':
+            return _tags_dsf(path)
+        if ext == '.dff':
+            return _tags_dff(path)
+        if ext in ('.ape', '.wv', '.mka'):
+            return _tags_ape(path)
+    except OSError:
+        if strict:
+            raise
+    except Exception:
+        pass
+    return {}

@@ -105,6 +105,9 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 .dbar #dmove,.dbar #drestore{white-space:nowrap}
 .danger{background:#5a2230;border:1px solid #8d3546;color:#ffd6dc;padding:6px 12px;border-radius:6px;cursor:pointer}
 .danger:disabled{opacity:.4;cursor:not-allowed}
+.revbar{background:#191d26;border-top:1px solid var(--line)}
+.revbar b{font-size:12px;color:#cfd8e8}
+.revlist{max-height:32vh;min-height:56px;flex:0 0 auto;border-top:1px solid var(--line);overflow:auto}
 </style></head><body>
 
 <header>
@@ -268,10 +271,24 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
       </select>
       <button class="ghost" onclick="dupSelectAll(true)">全选待移</button>
       <button class="ghost" onclick="dupSelectAll(false)">全不选</button>
-      <button class="ghost" id="drestore" onclick="dupRestore()" disabled>一键恢复（复核区为空）</button>
+      <button class="ghost" id="drestore" onclick="revFold()" disabled>复核区（空）</button>
       <button class="danger" id="dmove" onclick="dupMove()" disabled title="移到卡上 _dupes_review，保留原目录结构，不删除">移动勾选的</button>
     </div>
     <div class="list" id="dlist"><div class="empty">点「开始查找」，按上面的开关决定哪些算重复、哪些算版本</div></div>
+
+    <div id="revbody" style="display:none">
+      <div class="dbar revbar">
+        <b>复核区</b>
+        <span id="rstat" class="tag">空</span>
+        <span style="flex:1"></span>
+        <button class="ghost" onclick="revLoad()">刷新</button>
+        <button class="ghost" onclick="revAll(true)">全选</button>
+        <button class="ghost" onclick="revAll(false)">全不选</button>
+        <button class="ghost" id="rrestore" onclick="revRestore()" disabled>恢复勾选</button>
+        <button class="danger" id="rpurge" onclick="revPurge()" disabled title="直接删除，不进回收站，同时从索引移除">彻底删除勾选</button>
+      </div>
+      <div class="list revlist" id="rlist"></div>
+    </div>
   </div>
 </div>
 
@@ -718,8 +735,9 @@ $('#q').addEventListener('keydown', e => { if (e.key==='Enter') addChecked(); })
 (async () => {
   await refreshDrives();
   const q = new URLSearchParams(location.search).get('root');
-  if (q) setRoot(q.replace(/\\+$/, ''));
   applyState();
+  // 链接里显式指定的 root 优先于「上次记忆」，否则分享/书签的链接会被旧路径覆盖
+  if (q) setRoot(q.replace(/\\+$/, ''));
   if ($('#drv').value) loadIndex();
 })();
 
@@ -734,38 +752,117 @@ function dupOpts(){
 function tierName(t){ return t === 'confirm' ? '确认重复' : (t === 'version' ? '版本' : '疑似'); }
 
 
+// ---------------- 复核区（可勾选恢复 / 彻底删除） ----------------
+let revItems = [], revSel = new Set();
+
 async function dupReviewStat(){
   const root = $('#drv').value;
   const b = $('#drestore');
-  if (!root){ if (b){ b.disabled = true; b.textContent = '一键恢复（未选卡）'; } return {count: 0, size: 0}; }
+  if (!root){ if (b){ b.disabled = true; b.textContent = '复核区（未选卡）'; } return {count: 0, size: 0}; }
   try{
     const j = await api('/api/dupes_review', {root});
     if (j.error) return {count: 0, size: 0};
+    revItems = j.items || [];
+    revSel = new Set([...revSel].filter(d => revItems.some(i => i.dest === d)));
     if (b){
       b.disabled = !j.count;
-      b.textContent = j.count ? `一键恢复（${j.count} 首 / ${fmtSize(j.size)}）` : '一键恢复（复核区为空）';
-      b.title = j.count ? '把 _dupes_review 里的文件按原路径搬回去' : '';
+      b.textContent = j.count ? `复核区（${j.count} 首 / ${fmtSize(j.size)}）` : '复核区（空）';
+      b.title = j.count ? '展开 / 收起复核区，可勾选恢复或彻底删除' : '';
     }
+    revRender();
     return j;
   }catch(e){ return {count: 0, size: 0}; }
 }
 
-async function dupRestore(){
-  const st = await dupReviewStat();
-  if (!st.count) return toast('复核区是空的');
-  if (!confirm(`把 _dupes_review 里的 ${st.count} 个文件（${fmtSize(st.size)}）按原路径搬回去？\n\n原位置已经有文件的不覆盖，会留在复核区并提示。`)) return;
-  $('#drestore').disabled = true;
+function revFold(){
+  const el = $('#revbody');
+  const open = el.style.display !== 'none';
+  el.style.display = open ? 'none' : '';
+  if (!open){
+    dupReviewStat();
+    setTimeout(() => el.scrollIntoView({block: 'nearest'}), 30);
+  }
+}
+
+const revBaseName = p => String(p || '').split('/').pop();
+
+function revRender(){
+  const box = $('#rlist');
+  if (!revItems.length){
+    box.innerHTML = '<div class="empty">复核区是空的。在列表里勾选后点「移动勾选的」，文件会先搬到这里，确认不要了再删。</div>';
+    revBar(); return;
+  }
+  box.innerHTML = revItems.map(it => {
+    const t = it.tag || {}, on = revSel.has(it.dest);
+    const name = t.title || revBaseName(it.dest);
+    const dir = it.known === false
+      ? '（手工拖入，原位置未知）'
+      : (it.rel.split('/').slice(0, -1).join('/') || '—');
+    return `<div class="ditem">
+      <input type="checkbox" ${on ? 'checked' : ''} onchange="revPick(this)" data-dest="${esc(it.dest)}">
+      <span class="nm" title="${esc(it.rel)}">${esc(name)}</span>
+      <span class="ar" title="${esc(t.artist || '')}">${esc(t.artist || '—')}</span>
+      <span class="al" title="${esc(t.album || '')}">${esc(t.album || '—')}</span>
+      <span class="me">${t.dur ? mmss(t.dur) : '未知'}</span>
+      <span class="sz">${fmtSize(it.size)}</span>
+      <span class="ex">${esc(revBaseName(it.dest).split('.').pop() || '')}</span>
+      <span class="dr" title="${esc(it.rel)}">${esc(dir)}</span>
+    </div>`;
+  }).join('');
+  revBar();
+}
+
+function revPick(el){ el.checked ? revSel.add(el.dataset.dest) : revSel.delete(el.dataset.dest); revBar(); }
+function revAll(on){ revSel = new Set(on ? revItems.map(i => i.dest) : []); revRender(); }
+
+function revBar(){
+  const n = revSel.size;
+  const sum = arr => arr.reduce((a, b) => a + b.size, 0);
+  $('#rstat').textContent = revItems.length
+    ? `${revItems.length} 首 · ${fmtSize(sum(revItems))}` : '空';
+  const sel = revItems.filter(i => revSel.has(i.dest));
+  const r = $('#rrestore'), p = $('#rpurge');
+  if (r){ r.disabled = !n; r.textContent = n ? `恢复勾选（${n}）` : '恢复勾选'; }
+  if (p){ p.disabled = !n; p.textContent = n ? `彻底删除勾选（${fmtSize(sum(sel))}）` : '彻底删除勾选'; }
+}
+
+async function revLoad(){ await dupReviewStat(); }
+
+async function revRestore(){
+  const dests = [...revSel];
+  if (!dests.length) return toast('没有勾选');
+  const sz = revItems.filter(i => revSel.has(i.dest)).reduce((a, b) => a + b.size, 0);
+  if (!confirm(`把勾选的 ${dests.length} 个文件（${fmtSize(sz)}）按原路径恢复？\n\n原位置已经有文件的不覆盖，会留在复核区并提示。`)) return;
+  $('#rrestore').disabled = true;
   try{
-    const j = await api('/api/dupes_restore', {root: $('#drv').value});
+    const j = await api('/api/dupes_restore', {root: $('#drv').value, dests});
     if (j.error) return toast(j.error);
     toast(`已恢复 ${j.restored.length} 首` +
       (j.conflicts.length ? `，${j.conflicts.length} 个因原位置已有文件被跳过` : '') +
-      (j.left ? `，复核区还剩 ${j.left} 首` : '，复核区已清空') +
-      (j.stuck && j.stuck.length ? `（${j.stuck.length} 个空目录没删掉，不影响文件）` : ''), 6000);
+      (j.left ? `，复核区还剩 ${j.left} 首` : '，复核区已清空'), 6000);
+    revSel = new Set();
     await loadIndex();
     await dupFind();
     await dupReviewStat();
-  } finally { dupBar(); }
+  } finally { revBar(); }
+}
+
+async function revPurge(){
+  const dests = [...revSel];
+  if (!dests.length) return toast('没有勾选');
+  const sz = revItems.filter(i => revSel.has(i.dest)).reduce((a, b) => a + b.size, 0);
+  if (!confirm(`彻底删除勾选的 ${dests.length} 个文件（${fmtSize(sz)}）？\n\n⚠️ 文件直接从卡上删除，不进回收站、无法撤销；\n同时会从索引里移除这些条目。\n\n建议先「恢复勾选」回原位试听确认，再回来删。`)) return;
+  $('#rpurge').disabled = true;
+  try{
+    const j = await api('/api/dupes_purge', {root: $('#drv').value, dests});
+    if (j.error) return toast(j.error);
+    toast(`已删除 ${j.purged.length} 首，释放 ${fmtSize(j.bytes)}` +
+      (j.errors.length ? `，${j.errors.length} 个失败` : '') +
+      (j.left ? `，复核区还剩 ${j.left} 首` : '，复核区已清空'), 6000);
+    revSel = new Set();
+    await loadIndex();
+    await dupReviewStat();
+  } finally { revBar(); }
 }
 
 async function dupFind(){
@@ -868,6 +965,7 @@ async function dupMove(){
     const j = await api('/api/dupes_move', {root: $('#drv').value, rels});
     if (j.error) return toast(j.error);
     toast(`已移动 ${j.moved.length} 首 → ${j.dest}\\` + (j.errors.length ? `，${j.errors.length} 个失败` : ''));
+    if (j.moved.length) $('#revbody').style.display = '';   // 移完直接摊开复核区
     await loadIndex();
     await dupFind();
     await dupReviewStat();

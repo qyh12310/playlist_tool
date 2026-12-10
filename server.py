@@ -10,7 +10,8 @@ from urllib.parse import urlparse
 
 from config import APP_VERSION, TAG_WORKERS
 from core import cache_file, list_drives, load_cache, pick_folder
-from dupes import find_duplicates, move_dupes, restore_dupes, review_stat
+from dupes import (find_duplicates, move_dupes, purge_dupes, restore_dupes,
+                   review_stat)
 from indexer import JOBS, _job_new, _repair_worker, _scan_worker
 from m3u import (build_lines, find_m3u, norm_sep, read_any, rewrite_one,
                  rewrite_one_preview, write_text)
@@ -138,6 +139,15 @@ class Handler(BaseHTTPRequestHandler):
             if not root or not os.path.isdir(root):
                 return {'error': '卡根目录无效'}
             return restore_dupes(root, d.get('dests') or None)
+
+        if path == '/api/dupes_purge':
+            root = os.path.abspath(d.get('root') or '')
+            if not root or not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            dests = [str(x) for x in (d.get('dests') or []) if x]
+            if not dests:
+                return {'error': '没勾选文件'}
+            return purge_dupes(root, dests)
 
         if path == '/api/dupes_move':
             root = os.path.abspath(d.get('root') or '')

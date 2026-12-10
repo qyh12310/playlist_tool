@@ -9,7 +9,7 @@ PORT = 8765
 HERE = (os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)
         else os.path.dirname(os.path.abspath(__file__)))
 CACHE_DIR = os.path.join(HERE, 'cache')
-APP_VERSION = '1.2.2'
+APP_VERSION = '1.2.3'
 TAG_WORKERS = int(os.environ.get('M3U_WORKERS') or 8)
 
 AUDIO_EXTS = {

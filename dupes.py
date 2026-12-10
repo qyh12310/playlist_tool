@@ -18,12 +18,14 @@ _GKEY = re.compile(r'\b([a-g])\s?(major|minor|moll|dur)\b')
 _CNUM = re.compile(r'第([一二三四五六七八九十]+)')
 
 # 版本类别：命中即视为「同一首的不同版本」，不参与合并
+# 拉丁词由 _kw_hit 按词边界比对，空格会展开成 [\s._-]*，所以 'inst' 一条即可覆盖
+# inst. / inst mix / inst-；不要为每种写法各加一条
 DUP_VER_RULES = [
     ('remaster', ('remaster', 'remastered', 'remastering', 'リマスター', '重制', '重製')),
     ('offvocal', ('off vocal', 'off-vocal', 'offvocal', 'no lead', 'no-lead', 'ナシ',
-                  'なし', 'アカペラ', 'アカペラアレンジ', 'acapella', 'a cappella', 'acappella',
-                  'カラオケ', 'karaoke', '伴奏', 'オフボーカル', 'オフヴォーカル')), 
-    ('instrumental', ('instrumental', 'inst.', 'inst ', 'インスト')),
+                  'なし', 'アカペラ', 'acapella', 'a cappella', 'acappella',
+                  'カラオケ', 'karaoke', '伴奏', 'オフボーカル', 'オフヴォーカル')),
+    ('instrumental', ('instrumental', 'inst', 'インスト')),
     ('size', ('size', 'サイズ')),
     ('chorus', ('合唱', '独唱', 'ソロ', 'solo', 'デュエット', 'duet', 'chorus', 'コーラス',
                 '全員', 'ユニット', 'all star')),
@@ -72,9 +74,11 @@ def _art_tokens(s):
         if not unit:
             continue
         whole = unit.replace(' ', '')
-        if len(whole) >= 2:
+        if len(whole) >= 2:            # 单字符 token 多是 "CV:" / "feat." 拆出来的残渣
             toks.add(whole)
         for w in unit.split():
+            # 代价：单字母艺人（M / K）认不出来。宁可漏判也不要把残渣当歌手，
+            # 因为假阳性会让「不同歌手」的判定失效，波及整组
             if len(w) >= 2 and w not in ART_STOP:
                 toks.add(w)
     return frozenset(toks)
@@ -114,19 +118,22 @@ def _br_class(b, base):
         if hanz and not latin and not kana:                     # (千本樱)
             if base_kana or base_hanz:
                 return 'alias', ''
+        # 20 是经验值：短拉丁括号多半是译名或英文副题（(Initial)、(reunion)）；
+        # 更长的通常是一整句说明 / feat. 合作方，当区分符比当译名安全
         if latin and not hanz and not kana and len(b) <= 20:    # (Initial)
             if base_kana or base_hanz:
                 return 'alias', ''
     return 'content', ''
 
 
+# 26 是经验上限：破折号里夹的版本词（-Instrumental-）通常很短，
+# 放开长度会把「曲名 - 一整句副标题 - 曲名」也当成版本
 DUP_DASH = re.compile(r'[-–—~～]\s*([^-–—~～]{1,26}?)\s*[-–—~～]')
 
 
 def _dup_parts(title, opts):
     t = _dnorm(title)
-    base = t
-    sig, disc, alias, content = set(), set(), [], []
+    sig, disc, content = set(), set(), []
     for m in DUP_BR.finditer(t):
         inner = m.group(1)
         cls, kw = _br_class(inner, DUP_BR.sub(' ', t))
@@ -139,9 +146,9 @@ def _dup_parts(title, opts):
             if not opts.get('drop_source', True):
                 content.append(_dnorm(inner))
         elif cls == 'alias':
-            if opts.get('merge_alias', True):
-                alias.append(_dnorm(inner))
-            else:
+            # 译名括号（千本桜(千本樱)）默认合并：不进 content 就不参与区分，
+            # 主体里的假名/汉字已经能对上，不需要额外动作
+            if not opts.get('merge_alias', True):
                 content.append(_dnorm(inner))
         else:
             content.append(_dnorm(inner))
@@ -155,10 +162,6 @@ def _dup_parts(title, opts):
             else:
                 content.append(_dnorm(m.group(1)))
     base = DUP_BR.sub(' ', body)
-    if opts.get('merge_alias', True):
-        for a in alias:
-            if a and a in base:                                   # 括号里的译名已在主体里
-                pass
     def key(x):
         x = re.sub(r'[\-–—_\.,!?\'"`~:;；、·/\\|。，．・（）「」『』〈〉《》【】〔〕…‥]+', '', x)
         return re.sub(r'\s+', '', x)
@@ -201,7 +204,8 @@ def _split_artist(arr):
 
 
 def _cluster_dur(arr, tol=2.0):
-    """按时长聚：同组内允许 ±2s 或 2%（两版母带常有 1~3s 差）"""
+    """按时长聚。取 max(2s, 2%)：短曲靠绝对容差，长曲靠相对容差——
+    8 分钟的曲子若只给 2s，母带差异稍大就会把同一首拆成两组"""
     out = []
     for r in sorted(arr, key=lambda x: x['dur'] or 0):
         placed = False

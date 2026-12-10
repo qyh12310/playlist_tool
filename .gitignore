@@ -3,6 +3,7 @@ cache/
 build/
 dist/
 __pycache__/
+docs/
 *.spec
 *.log
 _dmg.json

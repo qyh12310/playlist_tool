@@ -3,7 +3,9 @@
 给只认 m3u 的 HiFi 播放器做播放列表的小工具。播放器把 SD 卡在机器内部叫 `A:\`，插到电脑上却变成别的盘符，
 所以手工做列表要挨个复制路径、挨个改盘符——这个工具把这堆活自动化掉。
 
-纯 Python 标准库（http.server + 内嵌单页界面），不装任何依赖；也提供打包好的 exe。
+纯 Python 标准库（http.server + 内嵌单页界面），不装任何依赖；也提供打包好的单文件 exe。
+
+**下载**：[发行版页面](https://gitee.com/qyh12310/playlist_tool/releases) · 仓库内 [`dist/HiFi播放列表工具.exe`](https://gitee.com/qyh12310/playlist_tool/raw/master/dist/HiFi%E6%92%AD%E6%94%BE%E5%88%97%E8%A1%A8%E5%B7%A5%E5%85%B7.exe)
 
 ## 一图流
 
@@ -119,3 +121,7 @@ dist/                    打包产物
 - **v1.0.2** — 补齐所有格式的时长读取（m4a/mp3/wav/dsf/dff/ape），修 MP3 位率表 Layer 标反导致纯 CBR 文件时长错一半；兼容「ID3v2 头 + FLAC」混合容器；ID3v1 与 ID3v2(enc=0) 的日文/中文乱码自动按 GBK/Shift-JIS 重解
 - **v1.0.1** — 修复换读卡器/换盘符后认不出同一张卡（`/api/drives` 原来只支持 GET，前端用 POST 拿不到序列号；记忆改为卷优先）
 - **v1.0.0** — 首个可用版本：m3u 生成 / 盘符重写 / 标签索引 / 两阶段扫描 + 进度 / 按卷序列号认卡 / 增量扫描 / 损坏文件标记
+
+## 许可协议
+
+Apache License 2.0，见 [LICENSE](LICENSE)。

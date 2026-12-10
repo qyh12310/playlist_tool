@@ -164,7 +164,7 @@ class Handler(BaseHTTPRequestHandler):
             root = d.get('root') or ''
             if not os.path.isdir(root):
                 return {'error': '目录不存在：%s' % root}
-            return find_empty_dirs(root)
+            return find_empty_dirs(root, d.get('opts') or None)
 
         if path == '/api/empty_move':
             root = os.path.abspath(d.get('root') or '')

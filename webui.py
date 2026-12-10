@@ -297,6 +297,10 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 
   <!-- ================= 页4 清理空文件夹 ================= -->
   <div class="page" id="p4">
+    <div class="dopts" id="copts">
+      <label><input type="checkbox" data-opt="keep_lyrics" checked onchange="cleanOptsChanged()"> 排除歌词文件夹（只放 .lrc，或目录名带 Lyrics / 歌词）</label>
+      <label><input type="checkbox" data-opt="keep_playlists" checked onchange="cleanOptsChanged()"> 排除播放列表文件夹（只放 .m3u，或目录名带 Playlist / 歌单）</label>
+    </div>
     <div class="dbar">
       <button class="pri" id="cgo" onclick="cleanFind()">开始查找</button>
       <span id="cstat" class="tag">未查找</span>
@@ -312,7 +316,7 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
       <button class="ghost" id="ctrash" onclick="trashFold()" disabled>回收区（空）</button>
       <button class="danger" id="cmove" onclick="cleanMove()" disabled title="移到卡上 _empty_trash，可恢复">清理勾选的</button>
     </div>
-    <div class="list" id="clist"><div class="empty">点「开始查找」：列出整棵子树里<strong>没有任何音乐文件</strong>的目录<br>只剩封面图、说明文档、网址快捷方式的也算——列表里会写明里面还剩什么</div></div>
+    <div class="list" id="clist"><div class="empty">点「开始查找」：列出整棵子树里<strong>没有任何音乐文件</strong>的目录<br>只剩封面图、说明文档、网址快捷方式的也算——列表里会写明里面还剩什么<br>歌词文件夹和播放列表文件夹默认不列（上面两个开关可以取消排除）</div></div>
 
     <div id="trbody" style="display:none">
       <div class="dbar revbar">
@@ -409,6 +413,7 @@ function setRoot(v){
   }
   $('#drv').value = v;
   localStorage.setItem('m3u_root', v);
+  cleanScanned = false;              // 换卡后旧结果作废，改开关不该触发重扫
   const vv = volRel();
   if (vv.vol) localStorage.setItem('m3u_vol', vv.vol + '|' + vv.rel);
   syncDrv2();
@@ -1022,21 +1027,38 @@ async function dupMove(){
 // ---------------- 页4：清理空文件夹 ----------------
 let cleanItems = [], cleanSel = new Set();
 let trashList = [], trashSel = new Set();
+let cleanScanned = false;
 
 const clsName = c => c === 'empty' ? '空目录' : (c === 'media' ? '只剩封面/文档' : '含其它文件');
+
+function cleanOpts(){
+  const o = {};
+  document.querySelectorAll('#copts input[data-opt]').forEach(el => { o[el.dataset.opt] = el.checked; });
+  return o;
+}
+
+function cleanOptsChanged(){
+  if (cleanScanned) cleanFind();     // 已经扫过就按新开关重来一遍
+}
 
 async function cleanFind(){
   const root = $('#drv').value;
   if (!root) return toast('先选卡根目录');
   $('#cgo').disabled = true; $('#cstat').textContent = '查找中…';
   try{
-    const j = await api('/api/empty_dirs', {root});
+    const j = await api('/api/empty_dirs', {root, opts: cleanOpts()});
     if (j.error) return toast(j.error);
     cleanItems = j.items || [];
+    cleanScanned = true;
     cleanSel = new Set([...cleanSel].filter(r => cleanItems.some(i => i.rel === r)));
     const st = j.stat;
-    $('#cstat').textContent = `${st.dirs} 个 · ${st.files} 个文件 / ${fmtSize(st.size)}`
+    let txt = `${st.dirs} 个 · ${st.files} 个文件 / ${fmtSize(st.size)}`
       + `（空 ${st.empty} · 只剩封面文档 ${st.media} · 含其它 ${st.other}）`;
+    const sk = [];
+    if (st.skipped_lyrics) sk.push(`歌词 ${st.skipped_lyrics}`);
+    if (st.skipped_playlists) sk.push(`播放列表 ${st.skipped_playlists}`);
+    if (sk.length) txt += ` · 已排除 ${sk.join(' / ')}`;
+    $('#cstat').textContent = txt;
     cleanRender();
     await trashStat();
   } finally { $('#cgo').disabled = false; }

@@ -7,15 +7,23 @@ import shutil
 import time
 from collections import Counter
 
-from config import AUDIO_EXTS, SKIP_DIRS
+from config import AUDIO_EXTS, LYRIC_EXTS, PLAYLIST_EXTS, SKIP_DIRS
 from core import load_cache, save_cache
 
 TRASH_DIR = '_empty_trash'
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
 DOC_EXT = {'.txt', '.nfo', '.log', '.cue', '.m3u', '.m3u8', '.pdf', '.doc', '.docx',
-           '.htm', '.html', '.url', '.lnk', '.ini', '.md', '.db', '.sfv'}
+           '.htm', '.html', '.url', '.lnk', '.ini', '.md', '.db', '.sfv'} | LYRIC_EXTS
+
+# 「歌词文件夹」「播放列表文件夹」虽然不是音乐目录，但通常要留着，默认排除
+CLEAN_OPTS_DEFAULT = {'keep_lyrics': True, 'keep_playlists': True}
+# 目录名命中这些词就认定用途（前提是整棵子树没有音频，按名字排除不会误伤音乐）
+LYRIC_DIR_KW = ('lyric', 'lrc', '歌词', '歌詞')
+PLAYLIST_DIR_KW = ('playlist', '播放列表', '歌单', '歌單', 'm3u')
 _CN = {'.jpg': '图片', '.jpeg': '图片', '.png': '图片', '.bmp': '图片', '.gif': '图片',
        '.webp': '图片', '.tif': '图片', '.tiff': '图片',
+       '.lrc': '歌词', '.lrcx': '歌词', '.qrc': '歌词', '.krc': '歌词', '.lr2': '歌词',
+       '.lys': '歌词', '.smi': '歌词',
        '.txt': '文本', '.nfo': 'nfo', '.log': '日志', '.cue': 'cue', '.m3u': '列表',
        '.m3u8': '列表', '.pdf': 'PDF', '.doc': '文档', '.docx': '文档', '.htm': '网页',
        '.html': '网页', '.url': '快捷方式', '.lnk': '快捷方式', '.ini': '配置',
@@ -50,27 +58,52 @@ def _classify(kinds):
     return 'other'           # 还夹着视频、压缩包之类，删前最好看一眼
 
 
-def find_empty_dirs(root, limit=4000):
-    """返回子树里没有任何音频文件的目录；只保留最外层（祖先已在列表里的不再重复）"""
+def _dir_kind(name, kinds):
+    """'lyrics' / 'playlist' / None —— 整棵子树里只有歌词或只有播放列表时返回类别。
+    先看目录名（Lyrics 里常混着 cover.jpg），再看内容（名字平平无奇但全是 .lrc）。
+    调用前提：该目录子树里没有任何音频文件。"""
+    low = (name or '').lower()
+    if any(k in low for k in LYRIC_DIR_KW):
+        return 'lyrics'
+    if any(k in low for k in PLAYLIST_DIR_KW):
+        return 'playlist'
+    if kinds:
+        exts = set(kinds)
+        if exts <= LYRIC_EXTS:
+            return 'lyrics'
+        if exts <= PLAYLIST_EXTS:
+            return 'playlist'
+    return None
+
+
+def find_empty_dirs(root, opts=None, limit=4000):
+    """返回子树里没有任何音频文件的目录；只保留最外层（祖先已在列表里的不再重复）。
+    opts: {'keep_lyrics': bool, 'keep_playlists': bool} —— 为真时把歌词/播放列表目录排除掉"""
     base = os.path.abspath(root)
+    opts = dict(CLEAN_OPTS_DEFAULT, **(opts or {}))
     found = []
 
     def walk(d, depth):
+        """返回 (子树里有音频, 文件数, 总字节, 扩展名计数)；后三项含所有子孙，便于判断「还剩什么」"""
         if depth > MAX_DEPTH:
-            return True          # 太深的不碰，按「有内容」处理，宁漏不误
+            return True, 0, 0, Counter()   # 太深的不碰，按「有内容」处理，宁漏不误
         has_audio = False
         nfiles, size, kinds = 0, 0, Counter()
         try:
             entries = list(os.scandir(d))
         except OSError:
-            return True
+            return True, 0, 0, Counter()
         for e in entries:
             try:
                 if e.is_dir(follow_symlinks=False):
                     if e.name.lower() in SKIP_DIRS or e.name.startswith('.'):
                         continue
-                    if walk(e.path, depth + 1):
+                    sub_audio, n, s, k = walk(e.path, depth + 1)
+                    if sub_audio:
                         has_audio = True
+                    nfiles += n
+                    size += s
+                    kinds.update(k)
                 else:
                     ext = os.path.splitext(e.name)[1].lower()
                     nfiles += 1
@@ -89,7 +122,7 @@ def find_empty_dirs(root, limit=4000):
                           'size': size, 'kinds': dict(kinds)})
             if len(found) >= limit:
                 raise _Full()
-        return has_audio
+        return has_audio, nfiles, size, kinds
 
     try:
         walk(base, 0)
@@ -106,18 +139,25 @@ def find_empty_dirs(root, limit=4000):
         tops.append(f)
 
     items = []
+    skipped = {'lyrics': 0, 'playlist': 0}
     for f in tops:
+        kind = _dir_kind(f['name'], f['kinds'])
+        if kind and opts.get('keep_lyrics' if kind == 'lyrics' else 'keep_playlists', True):
+            skipped[kind] += 1
+            continue
         cls = _classify(f['kinds'])
-        items.append({'rel': f['rel'], 'name': f['name'], 'cls': cls,
+        items.append({'rel': f['rel'], 'name': f['name'], 'cls': cls, 'kind': kind,
                       'files': f['files'], 'size': f['size'],
                       'desc': _desc(f['kinds']) or '空目录',
                       'kinds': f['kinds']})
     items.sort(key=lambda x: (-x['size'], x['rel'].lower()))
     stat = {'dirs': len(items), 'files': sum(i['files'] for i in items),
-            'size': sum(i['size'] for i in items)}
+            'size': sum(i['size'] for i in items),
+            'skipped_lyrics': skipped['lyrics'],
+            'skipped_playlists': skipped['playlist']}
     for k in ('empty', 'media', 'other'):
         stat[k] = sum(1 for i in items if i['cls'] == k)
-    return {'items': items, 'stat': stat, 'dir': TRASH_DIR}
+    return {'items': items, 'stat': stat, 'dir': TRASH_DIR, 'opts': opts}
 
 
 class _Full(Exception):

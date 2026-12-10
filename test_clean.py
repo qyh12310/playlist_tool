@@ -76,6 +76,12 @@ os.makedirs(os.path.join(CARD, 'Z', 'w'))
 # 不该被列：回收区、查重复核区
 put(os.path.join(CARD, '_m3utest', 'old', 'cover.jpg'))
 put(os.path.join(CARD, '_dupes_review', 'x', 'cover.jpg'))
+# 歌词 / 播放列表目录：默认排除（名字命中 与 内容全是 .lrc 两条路都测）
+put(os.path.join(CARD, 'Lyrics', '01 song.lrc'))
+put(os.path.join(CARD, 'Lyrics', 'cover.jpg'))
+put(os.path.join(CARD, '专辑D', '备份', 'x.lrc'))        # 名字不带 lyric，但整棵子树只有歌词
+put(os.path.join(CARD, 'Playlist', 'Playlist1.m3u'))
+put(os.path.join(CARD, '歌单', 'a.pls'))
 
 files, _ = scan_audio(CARD)
 save_cache(CARD, files)
@@ -97,6 +103,30 @@ check('分类 media', by.get('专辑B', {}).get('cls') == 'media', by.get('专�
 check('分类 empty', by.get('专辑C', {}).get('cls') == 'empty', by.get('专辑C'))
 check('分类 other', by.get('混装', {}).get('cls') == 'other', by.get('混装'))
 check('描述写清剩什么', '图片' in by.get('专辑B', {}).get('desc', ''), by.get('专辑B'))
+
+# 歌词 / 播放列表目录：默认排除
+check('歌词目录默认不列（名字命中 / 内容全是 lrc）',
+      'Lyrics' not in rels and '专辑D' not in rels, rels)
+check('播放列表目录默认不列（Playlist / 歌单）',
+      'Playlist' not in rels and '歌单' not in rels, rels)
+check('统计里写明排除了几个',
+      r['stat']['skipped_lyrics'] == 2 and r['stat']['skipped_playlists'] == 2, r['stat'])
+r_all = find_empty_dirs(CARD, {'keep_lyrics': False, 'keep_playlists': False})
+rels_all = [i['rel'] for i in r_all['items']]
+by_all = {i['rel']: i for i in r_all['items']}
+check('关掉开关后四个都出现',
+      all(x in rels_all for x in ('Lyrics', '专辑D', 'Playlist', '歌单')), rels_all)
+check('歌词目录归类为「只剩文档」', by_all.get('Lyrics', {}).get('cls') == 'media', by_all.get('Lyrics'))
+check('kind 标注正确', by_all.get('Lyrics', {}).get('kind') == 'lyrics'
+      and by_all.get('Playlist', {}).get('kind') == 'playlist', by_all)
+check('歌词目录描述里写「歌词」', '歌词' in by_all.get('Lyrics', {}).get('desc', ''),
+      by_all.get('Lyrics'))
+check('只关一个开关只放出一类',
+      [i['rel'] for i in find_empty_dirs(CARD, {'keep_lyrics': False,
+                                                'keep_playlists': True})['items']]
+      .count('Lyrics') == 1
+      and 'Playlist' not in [i['rel'] for i in find_empty_dirs(
+          CARD, {'keep_lyrics': False, 'keep_playlists': True})['items']])
 
 # 移动 B 与 空壳
 mv = move_dirs(CARD, ['专辑B', '空壳'])

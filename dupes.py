@@ -394,6 +394,9 @@ def move_dupes(root, rels, dest=REVIEW_DIR):
     base = os.path.abspath(root)
     moved, errs = [], []
     man = _load_manifest(root)
+    c = load_cache(root)
+    # 顺手把标签抄进清单：文件移走后索引里就没有它了，复核区界面得靠这份快照显示曲名
+    tag_of = {f['rel']: f.get('tag') for f in (c['files'] if c else [])}
     for rel in rels or []:
         src = os.path.join(base, rel.replace('/', os.sep))
         if not os.path.isfile(src):
@@ -412,12 +415,12 @@ def move_dupes(root, rels, dest=REVIEW_DIR):
             moved.append(rel)
             man.append({'rel': rel,
                         'dest': os.path.relpath(dst, base).replace(os.sep, '/'),
-                        'size': size, 'ts': int(time.time())})
+                        'size': size, 'ts': int(time.time()),
+                        'tag': tag_of.get(rel) or None})
         except OSError as e:
             errs.append({'rel': rel, 'err': str(e)})
     if moved:
         _save_manifest(root, man)
-        c = load_cache(root)
         if c:
             gone = set(moved)
             c['files'] = [f for f in c['files'] if f['rel'] not in gone]
@@ -425,16 +428,138 @@ def move_dupes(root, rels, dest=REVIEW_DIR):
     return {'moved': moved, 'errors': errs, 'dest': dest}
 
 
-def review_stat(root):
-    files = _review_files(root)
-    total = 0
+def _clean_review_dirs(base, rd):
+    """只删空目录。Windows 偶发占用，重试 4 次；返回删不掉的目录（含原因）"""
+    stuck = []
+    for _ in range(4):
+        stuck = []
+        for dp, dn, fn in os.walk(rd, topdown=False):
+            if dp == rd:
+                continue
+            try:
+                os.rmdir(dp)
+            except OSError as e:
+                stuck.append((os.path.relpath(dp, base), e.strerror))
+        if not stuck:
+            break
+        time.sleep(0.25)
+    try:
+        os.rmdir(rd)
+    except OSError as e:
+        if stuck:
+            stuck.append((REVIEW_DIR, e.strerror))
+    return stuck
+
+
+def review_items(root):
+    """复核区明细：dest / 原路径 / 大小 / 标签。
+    文件移走时索引里已删除，所以标签优先用清单快照；老清单没存标签的现场补读一次并回写"""
     base = os.path.abspath(root)
-    for rel in files:
+    raw = _load_manifest(root)
+    man = {m.get('dest'): m for m in raw if m.get('dest')}
+    out, dirty = [], False
+    for dest in _review_files(root):
+        full = os.path.join(base, dest.replace('/', os.sep))
         try:
-            total += os.path.getsize(os.path.join(base, rel.replace('/', os.sep)))
+            size = os.path.getsize(full)
         except OSError:
-            pass
-    return {'count': len(files), 'size': total, 'dir': REVIEW_DIR}
+            continue
+        m = man.get(dest)
+        known = bool((m or {}).get('rel'))
+        rel = ((m or {}).get('rel')
+               or (dest[len(REVIEW_DIR) + 1:] if dest.startswith(REVIEW_DIR + '/') else dest))
+        tag = (m or {}).get('tag') or {}
+        if not tag:
+            try:
+                tag = read_tags(full)
+            except Exception:
+                tag = {}
+        if not m:
+            # 没有清单项 = 手工拖进来的，不知道原路径。
+            # 这里绝不能把推导出来的 rel 落盘，否则删除时就无法反查索引条目
+            m = {'dest': dest, 'size': size, 'ts': int(time.time()), 'tag': tag or None}
+            raw.append(m)
+            man[dest] = m
+            dirty = True
+        elif tag and not m.get('tag'):
+            m['tag'] = tag
+            dirty = True
+        out.append({'dest': dest, 'rel': rel, 'size': size, 'tag': tag or {},
+                    'known': known})
+    if dirty:
+        _save_manifest(root, raw)
+    return out
+
+
+def review_stat(root):
+    items = review_items(root)
+    return {'count': len(items), 'size': sum(i['size'] for i in items),
+            'dir': REVIEW_DIR, 'items': items}
+
+
+def purge_dupes(root, dests):
+    """彻底删除复核区里的文件（不可恢复）：同时删索引条目、清单项与空目录"""
+    base = os.path.abspath(root)
+    rd = os.path.join(base, REVIEW_DIR)
+    rd_norm = os.path.normcase(rd).rstrip(os.sep) + os.sep
+    man = _load_manifest(root)
+    by_dest = {m.get('dest'): m for m in man if m.get('dest')}
+    c = load_cache(root)
+    purged, errs, gone_rel, gone_dest = [], [], set(), set()
+    total = 0
+    for dest in dests or []:
+        dest = str(dest).replace('\\', '/').strip('/')
+        if not dest.startswith(REVIEW_DIR + '/'):
+            errs.append({'dest': dest, 'err': '不在复核区'})
+            continue
+        full = os.path.normpath(os.path.join(base, dest.replace('/', os.sep)))
+        if not os.path.normcase(full).startswith(rd_norm):      # 防 .. 跳出复核区
+            errs.append({'dest': dest, 'err': '路径越界'})
+            continue
+        if os.path.splitext(full)[1].lower() not in AUDIO_EXTS:
+            errs.append({'dest': dest, 'err': '不是音频文件'})
+            continue
+        if not os.path.isfile(full):
+            errs.append({'dest': dest, 'err': '文件不存在'})
+            continue
+        try:
+            sz = os.path.getsize(full)
+            os.remove(full)
+        except OSError as e:
+            errs.append({'dest': dest, 'err': str(e)})
+            continue
+        purged.append(dest)
+        total += sz
+        gone_dest.add(dest)
+        rel = (by_dest.get(dest) or {}).get('rel')
+        if rel:
+            gone_rel.add(rel)
+        elif c:
+            # 手工拖进复核区的没有清单，只能反查：同名 + 同大小 + 原位置已经空了
+            # （原位置还有文件的同名条目是「保留」的那份，绝不能删）
+            stem, ext = os.path.splitext(os.path.basename(full))
+            nm = re.sub(r'\(\d+\)$', '', stem) + ext
+            cands = [f['rel'] for f in c['files']
+                     if os.path.basename(f['rel']) == nm and f.get('size') == sz
+                     and not os.path.isfile(os.path.join(base, f['rel'].replace('/', os.sep)))]
+            if len(cands) == 1:
+                gone_rel.add(cands[0])
+    if purged:
+        left = [m for m in man if m.get('dest') not in gone_dest]
+        if left:
+            _save_manifest(root, left)
+        else:
+            try:
+                os.remove(_manifest_path(root))
+            except OSError:
+                pass
+        if c:
+            keep = [f for f in c['files'] if f['rel'] not in gone_rel]
+            if len(keep) != len(c['files']):
+                save_cache(root, keep, bad=c.get('bad', 0))
+        _clean_review_dirs(base, rd)
+    return {'purged': purged, 'bytes': total, 'errors': errs,
+            'left': len(_review_files(root))}
 
 
 def restore_dupes(root, dests=None):
@@ -475,24 +600,7 @@ def restore_dupes(root, dests=None):
             except OSError:
                 pass
         rd = os.path.join(base, REVIEW_DIR)
-        stuck = []
-        for _ in range(4):                 # Windows 偶尔会短暂占用目录，重试几次
-            stuck = []
-            for dp, dn, fn in os.walk(rd, topdown=False):
-                if dp == rd:
-                    continue
-                try:
-                    os.rmdir(dp)           # 只删空目录
-                except OSError as e:
-                    stuck.append((os.path.relpath(dp, base), e.strerror))
-            if not stuck:
-                break
-            time.sleep(0.25)
-        try:
-            os.rmdir(rd)
-        except OSError as e:
-            if stuck:
-                stuck.append(('_dupes_review', e.strerror))
+        stuck = _clean_review_dirs(base, rd)
         # 回填索引：重新读这些文件的标签，不整盘重扫
         c = load_cache(root)
         if c:

@@ -102,6 +102,9 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 .dopts .lock{color:#6f7891}
 .dbar{display:flex;align-items:center;gap:8px;padding:6px 12px;border-bottom:1px solid var(--line);background:#141821;flex-wrap:wrap}
 .dbar #dstat{white-space:nowrap;flex:none}
+.dbar button{white-space:nowrap;flex-shrink:0}
+@media (max-width: 880px){ #clist .ditem .dr, #tlist .ditem .dr{display:none} }
+.ditem .nm{min-width:0}
 .dbar #dmove,.dbar #drestore{white-space:nowrap}
 .danger{background:#5a2230;border:1px solid #8d3546;color:#ffd6dc;padding:6px 12px;border-radius:6px;cursor:pointer}
 .danger:disabled{opacity:.4;cursor:not-allowed}
@@ -129,6 +132,7 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
   <div class="tab on" data-p="p1">① 生成播放列表</div>
   <div class="tab" data-p="p2">② 修复已有 m3u（改盘符）</div>
   <div class="tab" data-p="p3">③ 查重复</div>
+  <div class="tab" data-p="p4">④ 清理空文件夹</div>
 </div>
 
 <div class="wrap">
@@ -290,6 +294,40 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
       <div class="list revlist" id="rlist"></div>
     </div>
   </div>
+
+  <!-- ================= 页4 清理空文件夹 ================= -->
+  <div class="page" id="p4">
+    <div class="dbar">
+      <button class="pri" id="cgo" onclick="cleanFind()">开始查找</button>
+      <span id="cstat" class="tag">未查找</span>
+      <span style="flex:1"></span>
+      <select id="ccls" onchange="cleanRender()">
+        <option value="all">全部</option>
+        <option value="empty">真空目录</option>
+        <option value="media">只剩封面/文档</option>
+        <option value="other">含其它文件</option>
+      </select>
+      <button class="ghost" onclick="cleanPick('safe')">勾选空 + 封面</button>
+      <button class="ghost" onclick="cleanPick(false)">全不选</button>
+      <button class="ghost" id="ctrash" onclick="trashFold()" disabled>回收区（空）</button>
+      <button class="danger" id="cmove" onclick="cleanMove()" disabled title="移到卡上 _empty_trash，可恢复">清理勾选的</button>
+    </div>
+    <div class="list" id="clist"><div class="empty">点「开始查找」：列出整棵子树里<strong>没有任何音乐文件</strong>的目录<br>只剩封面图、说明文档、网址快捷方式的也算——列表里会写明里面还剩什么</div></div>
+
+    <div id="trbody" style="display:none">
+      <div class="dbar revbar">
+        <b>回收区</b>
+        <span id="tstat" class="tag">空</span>
+        <span style="flex:1"></span>
+        <button class="ghost" onclick="trashLoad()">刷新</button>
+        <button class="ghost" onclick="trashAll(true)">全选</button>
+        <button class="ghost" onclick="trashAll(false)">全不选</button>
+        <button class="ghost" id="trestore" onclick="trashRestore()" disabled>恢复勾选</button>
+        <button class="danger" id="tpurge" onclick="trashPurge()" disabled title="整棵目录直接删除，不进回收站">彻底删除勾选</button>
+      </div>
+      <div class="list revlist" id="tlist"></div>
+    </div>
+  </div>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -427,7 +465,15 @@ async function loadIndex(){
   const root = $('#drv').value;
   if (!root) return;
   const j = await api('/api/scan', {root});
-  if (j.error) return toast(j.error);
+  if (j.error){
+    // 记忆里的路径可能已经被删/换盘（比如临时目录），退回盘符根再试一次，不要卡死
+    const d = driveOf(root);
+    if (j.error.indexOf('目录不存在') === 0 && d && normRoot(d.root) !== normRoot(root)){
+      setRoot(d.root);
+      return loadIndex();
+    }
+    return toast(j.error);
+  }
   if (!j.cached || !j.count){ if (!curJob) startJob(''); return; }
   files = j.files;
   badCache = j.bad || countBad();
@@ -679,6 +725,8 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));
   document.querySelectorAll('.page').forEach(x=>x.classList.remove('on'));
   t.classList.add('on'); $('#'+t.dataset.p).classList.add('on');
+  if (t.dataset.p === 'p3') dupReviewStat();
+  if (t.dataset.p === 'p4') trashStat();
 });
 /* ---------- 上次状态 ---------- */
 const SKEY = 'm3u_state_v3';
@@ -970,6 +1018,199 @@ async function dupMove(){
     await dupFind();
     await dupReviewStat();
   } finally { dupBar(); }
+}
+// ---------------- 页4：清理空文件夹 ----------------
+let cleanItems = [], cleanSel = new Set();
+let trashList = [], trashSel = new Set();
+
+const clsName = c => c === 'empty' ? '空目录' : (c === 'media' ? '只剩封面/文档' : '含其它文件');
+
+async function cleanFind(){
+  const root = $('#drv').value;
+  if (!root) return toast('先选卡根目录');
+  $('#cgo').disabled = true; $('#cstat').textContent = '查找中…';
+  try{
+    const j = await api('/api/empty_dirs', {root});
+    if (j.error) return toast(j.error);
+    cleanItems = j.items || [];
+    cleanSel = new Set([...cleanSel].filter(r => cleanItems.some(i => i.rel === r)));
+    const st = j.stat;
+    $('#cstat').textContent = `${st.dirs} 个 · ${st.files} 个文件 / ${fmtSize(st.size)}`
+      + `（空 ${st.empty} · 只剩封面文档 ${st.media} · 含其它 ${st.other}）`;
+    cleanRender();
+    await trashStat();
+  } finally { $('#cgo').disabled = false; }
+}
+
+function cleanFiltered(){
+  const c = $('#ccls').value;
+  return c === 'all' ? cleanItems : cleanItems.filter(i => i.cls === c);
+}
+
+function cleanRender(){
+  const arr = cleanFiltered(), box = $('#clist');
+  if (!arr.length){
+    box.innerHTML = '<div class="empty">没有符合条件的目录</div>';
+    cleanBar(); return;
+  }
+  box.innerHTML = arr.map(it => {
+    const on = cleanSel.has(it.rel);
+    const up = it.rel.split('/').slice(0, -1).join('/') || '（卡根）';
+    return `<div class="ditem">
+      <input type="checkbox" ${on ? 'checked' : ''} onchange="cleanPickOne(this)" data-rel="${esc(it.rel)}">
+      <span class="nm" title="${esc(it.rel)}">${esc(it.name)}</span>
+      <span class="ar" title="${esc(clsName(it.cls) + '：' + it.desc)}">${esc(it.desc)}</span>
+      <span class="al" style="width:64px">${it.files} 个</span>
+      <span class="sz">${fmtSize(it.size)}</span>
+      <span class="dr" title="${esc(it.rel)}">${esc(up)}</span>
+    </div>`;
+  }).join('');
+  cleanBar();
+}
+
+function cleanPickOne(el){
+  el.checked ? cleanSel.add(el.dataset.rel) : cleanSel.delete(el.dataset.rel);
+  cleanBar();
+}
+
+function cleanPick(mode){
+  if (mode === false){
+    cleanSel = new Set();
+  } else {
+    cleanSel = new Set(cleanFiltered()
+      .filter(i => i.cls === 'empty' || i.cls === 'media').map(i => i.rel));
+  }
+  cleanRender();
+}
+
+function cleanBar(){
+  const n = cleanSel.size;
+  const sz = cleanItems.filter(i => cleanSel.has(i.rel)).reduce((a, b) => a + b.size, 0);
+  const b = $('#cmove');
+  b.disabled = !n;
+  b.textContent = n ? `清理勾选的（${n} 个 / ${fmtSize(sz)}）` : '清理勾选的';
+}
+
+async function cleanMove(){
+  const rels = [...cleanSel];
+  if (!rels.length) return toast('没有勾选目录');
+  const sz = cleanItems.filter(i => cleanSel.has(i.rel)).reduce((a, b) => a + b.size, 0);
+  if (!confirm(`把勾选的 ${rels.length} 个目录（${fmtSize(sz)}）移到回收区 _empty_trash？\n\n`
+    + `这些目录里已经没有音乐文件，剩下的封面/文档会一起搬走，不会直接删除；\n`
+    + `移动后可在「回收区」里恢复或彻底删除。`)) return;
+  $('#cmove').disabled = true;
+  try{
+    const j = await api('/api/empty_move', {root: $('#drv').value, rels});
+    if (j.error) return toast(j.error);
+    toast(`已清理 ${j.moved.length} 个目录` +
+      (j.pruned.length ? `，顺手删掉 ${j.pruned.length} 个变空的上级目录` : '') +
+      (j.errors.length ? `，${j.errors.length} 个失败` : ''), 6000);
+    if (j.moved.length) $('#trbody').style.display = '';
+    cleanSel = new Set();
+    await loadIndex();
+    await cleanFind();
+  } finally { cleanBar(); }
+}
+
+async function trashStat(){
+  const root = $('#drv').value;
+  const b = $('#ctrash');
+  if (!root){ if (b){ b.disabled = true; b.textContent = '回收区（未选卡）'; } return {count: 0, size: 0}; }
+  try{
+    const j = await api('/api/empty_trash', {root});
+    if (j.error) return {count: 0, size: 0};
+    trashList = j.items || [];
+    trashSel = new Set([...trashSel].filter(d => trashList.some(i => i.dest === d)));
+    if (b){
+      b.disabled = !j.count;
+      b.textContent = j.count ? `回收区（${j.count} 个 / ${fmtSize(j.size)}）` : '回收区（空）';
+    }
+    trashRender();
+    return j;
+  }catch(e){ return {count: 0, size: 0}; }
+}
+
+function trashFold(){
+  const el = $('#trbody');
+  const open = el.style.display !== 'none';
+  el.style.display = open ? 'none' : '';
+  if (!open){
+    trashStat();
+    setTimeout(() => el.scrollIntoView({block: 'nearest'}), 30);
+  }
+}
+
+function trashRender(){
+  const box = $('#tlist');
+  if (!trashList.length){
+    box.innerHTML = '<div class="empty">回收区是空的。清理掉的目录会先放这里，确认不要了再彻底删除。</div>';
+    trashBar(); return;
+  }
+  box.innerHTML = trashList.map(it => {
+    const on = trashSel.has(it.dest);
+    const name = it.rel ? it.rel.split('/').pop() : it.dest.split('/').pop();
+    const up = it.rel ? (it.rel.split('/').slice(0, -1).join('/') || '（卡根）') : '（手工拖入，无原路径）';
+    return `<div class="ditem">
+      <input type="checkbox" ${on ? 'checked' : ''} onchange="trashPick(this)" data-dest="${esc(it.dest)}">
+      <span class="nm" title="${esc(it.rel || it.dest)}">${esc(name)}</span>
+      <span class="ar" title="${esc(it.desc)}">${esc(it.desc)}</span>
+      <span class="al" style="width:64px">${it.files} 个</span>
+      <span class="sz">${fmtSize(it.size)}</span>
+      <span class="dr" title="${esc(it.rel || it.dest)}">${esc(up)}</span>
+    </div>`;
+  }).join('');
+  trashBar();
+}
+
+function trashPick(el){ el.checked ? trashSel.add(el.dataset.dest) : trashSel.delete(el.dataset.dest); trashBar(); }
+function trashAll(on){ trashSel = new Set(on ? trashList.map(i => i.dest) : []); trashRender(); }
+
+function trashBar(){
+  const n = trashSel.size;
+  const sum = arr => arr.reduce((a, b) => a + b.size, 0);
+  $('#tstat').textContent = trashList.length
+    ? `${trashList.length} 个 · ${fmtSize(sum(trashList))}` : '空';
+  const sel = trashList.filter(i => trashSel.has(i.dest));
+  const r = $('#trestore'), p = $('#tpurge');
+  if (r){ r.disabled = !n; r.textContent = n ? `恢复勾选（${n}）` : '恢复勾选'; }
+  if (p){ p.disabled = !n; p.textContent = n ? `彻底删除勾选（${fmtSize(sum(sel))}）` : '彻底删除勾选'; }
+}
+
+async function trashLoad(){ await trashStat(); }
+
+async function trashRestore(){
+  const dests = [...trashSel];
+  if (!dests.length) return toast('没有勾选');
+  if (!confirm(`把勾选的 ${dests.length} 个目录按原路径搬回去？\n\n原位置已有同名目录的不覆盖，会留在回收区。`)) return;
+  $('#trestore').disabled = true;
+  try{
+    const j = await api('/api/empty_restore', {root: $('#drv').value, dests});
+    if (j.error) return toast(j.error);
+    toast(`已恢复 ${j.restored.length} 个目录` +
+      (j.conflicts.length ? `，${j.conflicts.length} 个未恢复` : '') +
+      (j.left ? `，回收区还剩 ${j.left} 个` : '，回收区已清空'), 6000);
+    trashSel = new Set();
+    await cleanFind();
+    await trashStat();
+  } finally { trashBar(); }
+}
+
+async function trashPurge(){
+  const dests = [...trashSel];
+  if (!dests.length) return toast('没有勾选');
+  const sz = trashList.filter(i => trashSel.has(i.dest)).reduce((a, b) => a + b.size, 0);
+  if (!confirm(`彻底删除勾选的 ${dests.length} 个目录（${fmtSize(sz)}）？\n\n⚠️ 整棵目录直接从卡上删除，不进回收站、无法撤销。\n里面的封面、文档、种子会一起没。`)) return;
+  $('#tpurge').disabled = true;
+  try{
+    const j = await api('/api/empty_purge', {root: $('#drv').value, dests});
+    if (j.error) return toast(j.error);
+    toast(`已删除 ${j.purged.length} 个目录，释放 ${fmtSize(j.bytes)}` +
+      (j.errors.length ? `，${j.errors.length} 个失败` : '') +
+      (j.left ? `，回收区还剩 ${j.left} 个` : '，回收区已清空'), 6000);
+    trashSel = new Set();
+    await loadIndex();
+    await trashStat();
+  } finally { trashBar(); }
 }
 </script></body></html>
 """

@@ -9,7 +9,7 @@ PORT = 8765
 HERE = (os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)
         else os.path.dirname(os.path.abspath(__file__)))
 CACHE_DIR = os.path.join(HERE, 'cache')
-APP_VERSION = '1.3.0'
+APP_VERSION = '1.4.0'
 TAG_WORKERS = int(os.environ.get('M3U_WORKERS') or 8)
 
 AUDIO_EXTS = {
@@ -19,6 +19,6 @@ AUDIO_EXTS = {
 SKIP_DIRS = {
     'system volume information', '$recycle.bin', 'recycled', 'found.000',
     '.trash', '.trashes', '.spotlight-v100', '.fseventsd',
-    '_dupes_review', '_m3utest', '_inctest',
+    '_dupes_review', '_empty_trash', '_m3utest', '_inctest',
 }
 DRIVE_RE = re.compile(r'^([A-Za-z]):[\\/]')

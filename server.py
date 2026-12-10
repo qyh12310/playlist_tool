@@ -8,6 +8,8 @@ import time
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlparse
 
+from cleanup import (find_empty_dirs, move_dirs, purge_dirs, restore_dirs,
+                     trash_stat)
 from config import APP_VERSION, TAG_WORKERS
 from core import cache_file, list_drives, load_cache, pick_folder
 from dupes import (find_duplicates, move_dupes, purge_dupes, restore_dupes,
@@ -157,6 +159,42 @@ class Handler(BaseHTTPRequestHandler):
             if not rels:
                 return {'error': '没勾选文件'}
             return move_dupes(root, rels, d.get('dest') or '_dupes_review')
+
+        if path == '/api/empty_dirs':
+            root = d.get('root') or ''
+            if not os.path.isdir(root):
+                return {'error': '目录不存在：%s' % root}
+            return find_empty_dirs(root)
+
+        if path == '/api/empty_move':
+            root = os.path.abspath(d.get('root') or '')
+            if not root or not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            rels = [str(x) for x in (d.get('rels') or []) if x]
+            if not rels:
+                return {'error': '没勾选目录'}
+            return move_dirs(root, rels, d.get('dest') or '_empty_trash')
+
+        if path == '/api/empty_trash':
+            root = os.path.abspath(d.get('root') or '')
+            if not root or not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            return trash_stat(root)
+
+        if path == '/api/empty_restore':
+            root = os.path.abspath(d.get('root') or '')
+            if not root or not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            return restore_dirs(root, d.get('dests') or None)
+
+        if path == '/api/empty_purge':
+            root = os.path.abspath(d.get('root') or '')
+            if not root or not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            dests = [str(x) for x in (d.get('dests') or []) if x]
+            if not dests:
+                return {'error': '没勾选目录'}
+            return purge_dirs(root, dests)
 
         if path == '/api/find_m3u':
             root = d.get('root') or ''

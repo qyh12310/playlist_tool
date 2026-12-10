@@ -1,0 +1,512 @@
+# -*- coding: utf-8 -*-
+"""重复曲目检测，以及 `_dupes_review` 复核区的搬移 / 统计 / 一键恢复。"""
+import json
+import os
+import re
+import shutil
+import time
+
+from config import AUDIO_EXTS
+from core import _sort_files, load_cache, save_cache
+from tags import read_tags
+
+# ================= 重复曲目检测 =================
+DUP_BR = re.compile(r'[\(\（\[\【]([^\)）\]\】]*)[\)）\]\】]')
+_ROMAN = re.compile(r'(?<![a-z])(x{0,3})(ix|iv|v?i{0,3})(?![a-z])')
+_GSYM = re.compile(r'[△▽○●◎☆★♪♬♩※]')
+_GKEY = re.compile(r'\b([a-g])\s?(major|minor|moll|dur)\b')
+_CNUM = re.compile(r'第([一二三四五六七八九十]+)')
+
+# 版本类别：命中即视为「同一首的不同版本」，不参与合并
+DUP_VER_RULES = [
+    ('remaster', ('remaster', 'remastered', 'remastering', 'リマスター', '重制', '重製')),
+    ('offvocal', ('off vocal', 'off-vocal', 'offvocal', 'no lead', 'no-lead', 'ナシ',
+                  'なし', 'アカペラ', 'アカペラアレンジ', 'acapella', 'a cappella', 'acappella',
+                  'カラオケ', 'karaoke', '伴奏', 'オフボーカル', 'オフヴォーカル')), 
+    ('instrumental', ('instrumental', 'inst.', 'inst ', 'インスト')),
+    ('size', ('size', 'サイズ')),
+    ('chorus', ('合唱', '独唱', 'ソロ', 'solo', 'デュエット', 'duet', 'chorus', 'コーラス',
+                '全員', 'ユニット', 'all star')),
+    ('other', ('ver', 'version', 'mix', 'remix', 'arrange', 'アレンジ', 'edit', 'cover',
+               'カバー', 'live', 'acoustic', 'demo', '8bit', 'piano', '弾き語り', 'reprise',
+               'リミックス', 'take', 'リテイク')),
+]
+DUP_SRC_KW = ('from ', '原曲', 'tvアニメ', 'アニメ', '主題歌', '主题歌', 'より', 'ost',
+              'サントラ', 'original cover', '収録', 'オープニング', 'エンディング', 'ed ', 'op ')
+
+DUP_OPTS_DEFAULT = {
+    'diff_artist': False,        # 同名同长但歌手不同 → 列进「疑似」
+    'same_artist_diff_dur': True,  # 同歌手同名但时长不同 → 列进「版本」
+    'remaster': True,
+    'offvocal': True,
+    'instrumental': True,
+    'size': True,
+    'chorus': True,
+    'other': True,
+    'merge_alias': True,         # 括号=译名 → 视为同一首
+    'drop_source': True,         # 括号=来源说明 → 当噪音
+    'merge_case': True,          # 大小写/标点/全半角差异 → 视为同名
+    'merge_artist': True,        # 歌手标签多值/译名 → 视为同一歌手
+}
+
+
+def _dnorm(s):
+    import unicodedata
+    s = unicodedata.normalize('NFKC', s or '').casefold()
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+ART_STOP = {'cv', 'feat', 'ft', 'from', 'the', 'and', 'with', 'various', 'artists',
+            'unknown', 'va', 'star', 'stars'}
+
+
+def _art_tokens(s):
+    """歌手串 -> 名字集合。多值分隔符不统一（, ; / 、 & ×），括号里常有译名/声优"""
+    t = _dnorm(s)
+    t = DUP_BR.sub(lambda m: '\x00' + m.group(1) + '\x00', t)   # 括号内容也算名字（译名/声优）
+    t = re.sub(r'(?<![a-z])(cv|from|feat|ft|with|the)(?![a-z])\.?\s*[:：]?', ' ', t)
+    toks = set()
+    for unit in re.split(r'[;,\u3001&\u00d7|\x00]+', t):          # 顿号、&、×、括号
+        unit = unit.replace('\u30fb', '').replace('\uff65', '')   # 中点属于日文名字，不算分隔
+        unit = re.sub(r'[^0-9a-z\u3040-\u30ff\u4e00-\u9fff ]+', ' ', unit).strip()
+        if not unit:
+            continue
+        whole = unit.replace(' ', '')
+        if len(whole) >= 2:
+            toks.add(whole)
+        for w in unit.split():
+            if len(w) >= 2 and w not in ART_STOP:
+                toks.add(w)
+    return frozenset(toks)
+
+
+_KW_CACHE = {}
+
+
+def _kw_hit(kw, text):
+    """拉丁词按词边界比对（believe 不该命中 live，forever 不该命中 ver）；中日文才用子串"""
+    if not re.search(r'[a-z]', kw):
+        return kw in text
+    r = _KW_CACHE.get(kw)
+    if r is None:
+        body = re.escape(kw).replace(r'\ ', r'[\s._\-]*')
+        r = re.compile(r'(?<![a-z0-9])' + body + r'(?![a-z])')
+        _KW_CACHE[kw] = r
+    return bool(r.search(text))
+
+
+def _br_class(b, base):
+    nb = _dnorm(b)
+    for cls, kws in DUP_VER_RULES:
+        for kw in kws:
+            if _kw_hit(kw, nb):
+                return cls, kw.replace(' ', '')
+    if any(k in nb for k in DUP_SRC_KW):
+        return 'source', ''
+    hanz = re.search(r'[\u4e00-\u9fff]', b)
+    kana = re.search(r'[\u3040-\u30ff]', b)
+    latin = re.search(r'[A-Za-z]', b)
+    has_digit = re.search(r'\d', b)
+    base_kana = re.search(r'[\u3040-\u30ff]', base)
+    base_hanz = re.search(r'[\u4e00-\u9fff]', base)
+    base_latin = re.search(r'[A-Za-z]', base)
+    if not has_digit:
+        if hanz and not latin and not kana:                     # (千本樱)
+            if base_kana or base_hanz:
+                return 'alias', ''
+        if latin and not hanz and not kana and len(b) <= 20:    # (Initial)
+            if base_kana or base_hanz:
+                return 'alias', ''
+    return 'content', ''
+
+
+DUP_DASH = re.compile(r'[-–—~～]\s*([^-–—~～]{1,26}?)\s*[-–—~～]')
+
+
+def _dup_parts(title, opts):
+    t = _dnorm(title)
+    base = t
+    sig, disc, alias, content = set(), set(), [], []
+    for m in DUP_BR.finditer(t):
+        inner = m.group(1)
+        cls, kw = _br_class(inner, DUP_BR.sub(' ', t))
+        if cls in ('remaster', 'offvocal', 'instrumental', 'size', 'chorus', 'other'):
+            if opts.get(cls, True):
+                sig.add((cls, kw))
+            else:
+                content.append(_dnorm(inner))
+        elif cls == 'source':
+            if not opts.get('drop_source', True):
+                content.append(_dnorm(inner))
+        elif cls == 'alias':
+            if opts.get('merge_alias', True):
+                alias.append(_dnorm(inner))
+            else:
+                content.append(_dnorm(inner))
+        else:
+            content.append(_dnorm(inner))
+    body = t
+    for m in DUP_DASH.finditer(t):
+        cls, kw = _br_class(m.group(1), DUP_BR.sub(' ', t))
+        if cls in ('remaster', 'offvocal', 'instrumental', 'size', 'chorus', 'other'):
+            if opts.get(cls, True):
+                sig.add((cls, kw))
+                body = body.replace(m.group(0), ' ')
+            else:
+                content.append(_dnorm(m.group(1)))
+    base = DUP_BR.sub(' ', body)
+    if opts.get('merge_alias', True):
+        for a in alias:
+            if a and a in base:                                   # 括号里的译名已在主体里
+                pass
+    def key(x):
+        x = re.sub(r'[\-–—_\.,!?\'"`~:;；、·/\\|。，．・（）「」『』〈〉《》【】〔〕…‥]+', '', x)
+        return re.sub(r'\s+', '', x)
+    bk = key(base)
+    d = set()
+    for x in re.findall(r'\d+', t):
+        d.add('n:' + x)
+    for m in _ROMAN.finditer(t):
+        if m.group(0):
+            d.add('r:' + m.group(0))
+    d |= {'c:' + x for x in _CNUM.findall(t)}
+    for a, b in _GKEY.findall(t):
+        d.add('k:' + a + b)
+    d |= {'s:' + x for x in _GSYM.findall(t)}
+    for c in content:
+        if c:
+            d.add('b:' + key(c))
+    if not opts.get('merge_case', True):
+        d.add('x:' + t)
+    return {'base': bk, 'sig': frozenset(sig), 'disc': frozenset(d)}
+
+
+def _split_artist(arr):
+    """按歌手把同一个标题桶拆开：翻唱/异曲同名不应互相牵连"""
+    known = [r for r in arr if r['atoks']]
+    unknown = [r for r in arr if not r['atoks']]
+    if not known:
+        return [arr]
+    out = []
+    for r in known:
+        placed = False
+        for g in out:
+            if g[0]['atoks'] & r['atoks']:
+                g.append(r); placed = True; break
+        if not placed:
+            out.append([r])
+    if unknown:
+        out[-1].extend(unknown)
+    return out
+
+
+def _cluster_dur(arr, tol=2.0):
+    """按时长聚：同组内允许 ±2s 或 2%（两版母带常有 1~3s 差）"""
+    out = []
+    for r in sorted(arr, key=lambda x: x['dur'] or 0):
+        placed = False
+        for g in out:
+            ref = g[0]['dur'] or 0
+            if ref and r['dur'] and abs(r['dur'] - ref) <= max(tol, ref * 0.02):
+                g.append(r); placed = True; break
+        if not placed:
+            out.append([r])
+    return out
+
+
+def find_duplicates(root, opts=None):
+    o = dict(DUP_OPTS_DEFAULT)
+    o.update({k: bool(v) for k, v in (opts or {}).items() if k in DUP_OPTS_DEFAULT})
+    c = load_cache(root)
+    if not c:
+        return {'error': '还没有索引，先扫描一次'}
+    recs, skipped = [], 0
+    for f in c['files']:
+        if f['size'] <= 0:
+            skipped += 1
+            continue
+        tag = f.get('tag') or {}
+        t = (tag.get('title') or '').strip()
+        from_name = False
+        if not t:
+            t = os.path.splitext(f['name'])[0]
+            t = re.sub(r'^\s*\d{1,3}\s*[\.\-_、:：]\s*', '', t)
+            from_name = True
+        p = _dup_parts(t, o)
+        if not p['base']:
+            continue
+        recs.append({
+            'rel': f['rel'], 'name': f['name'], 'dir': f['dir'], 'ext': f['ext'],
+            'size': f['size'], 'title': t, 'from_name': from_name,
+            'artist': (tag.get('artist') or '').strip(),
+            'album': (tag.get('album') or '').strip(),
+            'dur': tag.get('dur') or 0,
+            'base': p['base'], 'sig': p['sig'], 'disc': p['disc'],
+            'orig': 0 if p['sig'] else 1,
+            'atoks': (_art_tokens(tag.get('artist') or '') if o['merge_artist']
+                      else (frozenset([_dnorm(tag.get('artist'))]) if tag.get('artist') else frozenset())),
+        })
+
+    buckets = {}
+    for r in recs:
+        buckets.setdefault((r['base'], r['disc']), []).append(r)
+
+    ext_rank = {'.dsf': 5, '.dff': 5, '.flac': 4, '.wav': 3, '.ape': 3, '.m4a': 2, '.mp3': 1}
+    def better(a, b):
+        if a.get('orig', 0) != b.get('orig', 0):
+            return a if a.get('orig', 0) > b.get('orig', 0) else b
+        ra, rb = ext_rank.get('.' + a['ext'].lower(), 0), ext_rank.get('.' + b['ext'].lower(), 0)
+        if ra != rb:
+            return a if ra > rb else b
+        if (a['dur'] or 0) != (b['dur'] or 0):
+            return a if (a['dur'] or 0) > (b['dur'] or 0) else b
+        return a if a['size'] > b['size'] else b
+
+    def item_of(r):
+        return {k: r[k] for k in ('rel', 'name', 'dir', 'ext', 'size', 'title', 'artist',
+                                  'album', 'dur', 'from_name', 'orig')}
+
+    groups, seen = [], set()
+
+    def emit(prefix, tier, why, arr):
+        key = (prefix,) + tuple(sorted(r['rel'] for r in arr))
+        if key in seen:
+            return
+        seen.add(key)
+        groups.append({'tier': tier, 'reason': why, 'items': [item_of(r) for r in arr]})
+
+    def tier_of(arr):
+        toks = [r['atoks'] for r in arr if r['atoks']]
+        if not toks:
+            return 'confirm', '同名同长（无歌手标签）'
+        common = set.intersection(*[set(t) for t in toks])
+        if common:
+            return 'confirm', '同名同长同歌手'
+        if len(toks) < len(arr):
+            return 'confirm', '同名同长（部分无歌手）'
+        return ('suspect', '同名同长·歌手不同') if o['diff_artist'] else (None, '')
+
+    for _, items in buckets.items():
+        if len(items) < 2:
+            continue
+        bysig = {}
+        for it in items:
+            bysig.setdefault(it['sig'], []).append(it)
+        reps, reasons = [], []
+        for sig, arr in bysig.items():
+            # 同一时长桶：先看是不是同一歌手
+            for g in _cluster_dur(arr):
+                if len(g) < 2:
+                    continue
+                parts = _split_artist(g)
+                if len(parts) == 1:
+                    emit('c', 'confirm', tier_of(g)[1] or '同名同长', g)
+                    continue
+                for part in parts:
+                    if len(part) >= 2:
+                        emit('c', 'confirm', '同名同长同歌手', part)
+                if o['diff_artist']:
+                    emit('s', 'suspect', '同名同长·歌手不同',
+                         [max(part, key=lambda x: x['size']) for part in parts])
+            # 同一歌手、同一版本但时长不同 → 版本
+            if o['same_artist_diff_dur']:
+                for acl in _split_artist(arr):
+                    dg = _cluster_dur(acl)
+                    if len(dg) > 1:
+                        emit('v', 'version', '同名·时长不同',
+                             [max(g, key=lambda x: x['size']) for g in dg])
+            reps.append(max(arr, key=lambda x: x['size']))
+            for cls, kw in sig:
+                if kw:
+                    reasons.append(kw)
+        if len(bysig) > 1:
+            emit('m', 'version', '版本：' + (' / '.join(sorted(set(reasons))) or '多版本'), reps)
+
+    order = {'confirm': 0, 'version': 1, 'suspect': 2}
+    groups.sort(key=lambda g: (order.get(g['tier'], 3), -len(g['items']), -sum(i['size'] for i in g['items'])))
+    for g in groups:
+        keep = g['items'][0]
+        for it in g['items']:
+            keep = better(keep, it)
+        g['keep'] = keep['rel']
+        origs = [i for i in g['items'] if i.get('orig')]
+        g['title'] = (origs[0] if origs else g['items'][0])['title']
+        g['saved'] = sum(i['size'] for i in g['items']) - keep['size']
+    stat = {
+        'files': len(recs), 'groups': len(groups),
+        'confirm': sum(1 for g in groups if g['tier'] == 'confirm'),
+        'version': sum(1 for g in groups if g['tier'] == 'version'),
+        'suspect': sum(1 for g in groups if g['tier'] == 'suspect'),
+        'dup_files': sum(len(g['items']) - 1 for g in groups),
+        'saved': sum(g['saved'] for g in groups),
+        'skipped': skipped,
+    }
+    return {'groups': groups, 'stat': stat, 'opts': o}
+
+
+REVIEW_DIR = '_dupes_review'
+
+
+def _manifest_path(root):
+    return os.path.join(os.path.abspath(root), REVIEW_DIR, '_manifest.json')
+
+
+def _load_manifest(root):
+    try:
+        with open(_manifest_path(root), encoding='utf-8') as f:
+            j = json.load(f)
+        return j if isinstance(j, list) else []
+    except Exception:
+        return []
+
+
+def _save_manifest(root, items):
+    p = _manifest_path(root)
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(items, f, ensure_ascii=False)
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _review_files(root):
+    """复核区里所有音频文件（相对卡根的路径，用 / 分隔）"""
+    base = os.path.abspath(root)
+    rd = os.path.join(base, REVIEW_DIR)
+    out = []
+    for dp, dn, fn in os.walk(rd):
+        for f in fn:
+            if f == '_manifest.json' or os.path.splitext(f)[1].lower() not in AUDIO_EXTS:
+                continue
+            full = os.path.join(dp, f)
+            out.append(os.path.relpath(full, base).replace(os.sep, '/'))
+    return out
+
+
+def move_dupes(root, rels, dest=REVIEW_DIR):
+    base = os.path.abspath(root)
+    moved, errs = [], []
+    man = _load_manifest(root)
+    for rel in rels or []:
+        src = os.path.join(base, rel.replace('/', os.sep))
+        if not os.path.isfile(src):
+            errs.append({'rel': rel, 'err': '文件不存在'})
+            continue
+        dst = os.path.join(base, dest, rel.replace('/', os.sep))
+        stem, ext = os.path.splitext(dst)
+        n = 1
+        while os.path.exists(dst):
+            dst = '%s(%d)%s' % (stem, n, ext)
+            n += 1
+        try:
+            size = os.path.getsize(src)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.move(src, dst)
+            moved.append(rel)
+            man.append({'rel': rel,
+                        'dest': os.path.relpath(dst, base).replace(os.sep, '/'),
+                        'size': size, 'ts': int(time.time())})
+        except OSError as e:
+            errs.append({'rel': rel, 'err': str(e)})
+    if moved:
+        _save_manifest(root, man)
+        c = load_cache(root)
+        if c:
+            gone = set(moved)
+            c['files'] = [f for f in c['files'] if f['rel'] not in gone]
+            save_cache(root, c['files'], bad=c.get('bad', 0))
+    return {'moved': moved, 'errors': errs, 'dest': dest}
+
+
+def review_stat(root):
+    files = _review_files(root)
+    total = 0
+    base = os.path.abspath(root)
+    for rel in files:
+        try:
+            total += os.path.getsize(os.path.join(base, rel.replace('/', os.sep)))
+        except OSError:
+            pass
+    return {'count': len(files), 'size': total, 'dir': REVIEW_DIR}
+
+
+def restore_dupes(root, dests=None):
+    """把复核区里的文件按原路径搬回去；目标已存在则不覆盖，列为冲突"""
+    base = os.path.abspath(root)
+    man = _load_manifest(root)
+    by_dest = {m.get('dest'): m for m in man if m.get('dest')}
+    todo = [d for d in (dests or []) if d] or _review_files(root)
+    restored, conflicts, missing = [], [], []
+    done_dest = set()
+    for dest in todo:
+        src = os.path.join(base, dest.replace('/', os.sep))
+        if not os.path.isfile(src):
+            missing.append(dest)
+            continue
+        rel = (by_dest.get(dest) or {}).get('rel')
+        if not rel:
+            rel = dest[len(REVIEW_DIR) + 1:] if dest.startswith(REVIEW_DIR + '/') else dest
+        target = os.path.join(base, rel.replace('/', os.sep))
+        if os.path.exists(target):
+            conflicts.append({'dest': dest, 'rel': rel, 'err': '原位置已有文件，未覆盖'})
+            continue
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.move(src, target)
+            restored.append(rel)
+            done_dest.add(dest)
+        except OSError as e:
+            conflicts.append({'dest': dest, 'rel': rel, 'err': str(e)})
+    # 清理清单与空目录
+    if restored:
+        left = [m for m in man if m.get('dest') not in done_dest]
+        if left:
+            _save_manifest(root, left)
+        else:
+            try:
+                os.remove(_manifest_path(root))
+            except OSError:
+                pass
+        rd = os.path.join(base, REVIEW_DIR)
+        stuck = []
+        for _ in range(4):                 # Windows 偶尔会短暂占用目录，重试几次
+            stuck = []
+            for dp, dn, fn in os.walk(rd, topdown=False):
+                if dp == rd:
+                    continue
+                try:
+                    os.rmdir(dp)           # 只删空目录
+                except OSError as e:
+                    stuck.append((os.path.relpath(dp, base), e.strerror))
+            if not stuck:
+                break
+            time.sleep(0.25)
+        try:
+            os.rmdir(rd)
+        except OSError as e:
+            if stuck:
+                stuck.append(('_dupes_review', e.strerror))
+        # 回填索引：重新读这些文件的标签，不整盘重扫
+        c = load_cache(root)
+        if c:
+            have = {f['rel'] for f in c['files']}
+            add = []
+            for rel in restored:
+                if rel in have:
+                    continue
+                full = os.path.join(base, rel.replace('/', os.sep))
+                try:
+                    tag = read_tags(full)
+                except Exception:
+                    tag = {}
+                add.append({'rel': rel, 'name': os.path.basename(rel),
+                            'dir': os.path.dirname(rel), 'size': os.path.getsize(full),
+                            'ext': os.path.splitext(rel)[1][1:].lower(), 'tag': tag})
+            c['files'] = c['files'] + add
+            _sort_files(c['files'])
+            save_cache(root, c['files'], bad=c.get('bad', 0))
+    return {'restored': restored, 'conflicts': conflicts, 'missing': missing,
+            'left': len(_review_files(root)), 'stuck': stuck if restored else []}

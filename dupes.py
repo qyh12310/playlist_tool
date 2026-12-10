@@ -61,6 +61,26 @@ def _dnorm(s):
 ART_STOP = {'cv', 'feat', 'ft', 'from', 'the', 'and', 'with', 'various', 'artists',
             'unknown', 'va', 'star', 'stars'}
 
+# feat./ft./featuring：合作演唱标记。同一首「A」与「A feat. B」是两次不同的演唱，
+# 不能当重复删掉，也不是同一首歌的母带差异——按「版本」处理。
+FEAT_RE = re.compile(r'(?i)(?<![a-z])(?:feat|ft|featuring)(?![a-z])\.?\s*')
+SIG_LABEL = {'feat': 'feat.'}
+
+
+def _feat_key(artist):
+    """歌手串里 feat. 之后的客座者指纹；没有 feat. 返回 None。
+    客座者不同（A feat.B / A feat.C）也算不同版本，所以把客座者的名字纳入指纹。"""
+    s = _dnorm(artist or '')
+    m = FEAT_RE.search(s)
+    if not m:
+        return None
+    rest = s[m.end():]
+    toks = ' '.join(sorted(_art_tokens(rest)))
+    if toks:
+        return toks
+    # 单字客座者（A feat. B）会被「歌名词至少 2 字符」那条规则滤掉，这里退回整体归一
+    return re.sub(r'[^0-9a-z\u3040-\u30ff\u4e00-\u9fff]+', '', rest) or '-'
+
 
 def _art_tokens(s):
     """歌手串 -> 名字集合。多值分隔符不统一（, ; / 、 & ×），括号里常有译名/声优"""
@@ -203,6 +223,14 @@ def _split_artist(arr):
     return out
 
 
+def _fmt_delta(sec):
+    """时长差显示：7s / 1:12 / 3:09"""
+    sec = int(sec or 0)
+    if sec < 60:
+        return '%ds' % sec
+    return '%d:%02d' % (sec // 60, sec % 60)
+
+
 def _cluster_dur(arr, tol=2.0):
     """按时长聚。取 max(2s, 2%)：短曲靠绝对容差，长曲靠相对容差——
     8 分钟的曲子若只给 2s，母带差异稍大就会把同一首拆成两组"""
@@ -239,16 +267,21 @@ def find_duplicates(root, opts=None):
         p = _dup_parts(t, o)
         if not p['base']:
             continue
+        arts = (tag.get('artist') or '').strip()
+        sig = set(p['sig'])
+        fk = _feat_key(arts)
+        if fk is not None:           # 合作演唱 → 版本标记（有无 feat. / 客座者是谁 都算差异）
+            sig.add(('feat', fk))
         recs.append({
             'rel': f['rel'], 'name': f['name'], 'dir': f['dir'], 'ext': f['ext'],
             'size': f['size'], 'title': t, 'from_name': from_name,
-            'artist': (tag.get('artist') or '').strip(),
+            'artist': arts,
             'album': (tag.get('album') or '').strip(),
             'dur': tag.get('dur') or 0,
-            'base': p['base'], 'sig': p['sig'], 'disc': p['disc'],
+            'base': p['base'], 'sig': frozenset(sig), 'disc': p['disc'],
             'orig': 0 if p['sig'] else 1,
-            'atoks': (_art_tokens(tag.get('artist') or '') if o['merge_artist']
-                      else (frozenset([_dnorm(tag.get('artist'))]) if tag.get('artist') else frozenset())),
+            'atoks': (_art_tokens(arts) if o['merge_artist']
+                      else (frozenset([_dnorm(arts)]) if arts else frozenset())),
         })
 
     buckets = {}
@@ -317,12 +350,18 @@ def find_duplicates(root, opts=None):
                 for acl in _split_artist(arr):
                     dg = _cluster_dur(acl)
                     if len(dg) > 1:
-                        emit('v', 'version', '同名·时长不同',
+                        ds = [g[0]['dur'] for g in dg if g[0]['dur']]
+                        delta = (max(ds) - min(ds)) if len(ds) > 1 else 0
+                        why = '同名·时长差 ' + _fmt_delta(delta)
+                        # 只差几秒的多半是同一录音的不同母带/裁剪，标一句让用户直接判断
+                        if delta and delta <= max(8, min(ds) * 0.05):
+                            why += '·疑似同一录音'
+                        emit('v', 'version', why,
                              [max(g, key=lambda x: x['size']) for g in dg])
             reps.append(max(arr, key=lambda x: x['size']))
             for cls, kw in sig:
                 if kw:
-                    reasons.append(kw)
+                    reasons.append(SIG_LABEL.get(cls, kw))
         if len(bysig) > 1:
             emit('m', 'version', '版本：' + (' / '.join(sorted(set(reasons))) or '多版本'), reps)
 

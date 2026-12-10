@@ -27,7 +27,7 @@ import webbrowser
 from http.server import ThreadingHTTPServer
 
 from config import APP_VERSION, CACHE_DIR, PORT
-from dupes import DUP_OPTS_DEFAULT, _art_tokens, _dup_parts
+from dupes import DUP_OPTS_DEFAULT, _art_tokens, _dup_parts, _feat_key, _fmt_delta
 from indexer import scan_audio
 from m3u import build_lines, rewrite_one, write_text
 from server import Handler
@@ -79,6 +79,17 @@ def _duptest():
           bool(_art_tokens('初音ミク/鏡音リン') & _art_tokens('鏡音リン、巡音ルカ')) and
           bool(_art_tokens('初音ミク & 鏡音リン') & _art_tokens('巡音ルカ, 鏡音リン')))
     check('日文中点不是分隔符', _art_tokens('アイナ・ジ・エンド') == frozenset({'アイナジエンド'}))
+    # feat. 是合作演唱标记：与无 feat 的版本、与不同客座者的版本都算「版本」，不是重复
+    check('A 与 A feat.B 判为不同（feat 已识别）', _feat_key('A feat. B') != _feat_key('A'))
+    check('同一客座者视为同一版本', _feat_key('A feat. B') == _feat_key('A Ft. B'))
+    check('客座者不同视为不同版本', _feat_key('A feat. B') != _feat_key('A feat. C'))
+    check('无 feat 不产生标记', _feat_key('A') is None)
+    check('Afeat.B 粘连不当 feat', _feat_key('Afeat.B') is None)
+    check('ClariS feat. 与 Pastel*Palettes 分开',
+          _feat_key('ClariS feat.丸山彩(CV.前島亜美) from Pastel*Palettes')
+          not in (None, _feat_key('Pastel*Palettes')))
+    # 时长差的显示
+    check('时长差格式化', _fmt_delta(7) == '7s' and _fmt_delta(189) == '3:09' and _fmt_delta(60) == '1:00')
     print('\n通过 %d / 失败 %d' % (ok, fail))
     return 0 if not fail else 1
 

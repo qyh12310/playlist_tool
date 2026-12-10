@@ -5,7 +5,10 @@
 
 纯 Python 标准库（http.server + 内嵌单页界面），不装任何依赖；也提供打包好的单文件 exe。
 
-**下载**：[发行版页面](https://gitee.com/qyh12310/playlist_tool/releases) · 仓库内 [`dist/HiFi播放列表工具.exe`](https://gitee.com/qyh12310/playlist_tool/raw/master/dist/HiFi%E6%92%AD%E6%94%BE%E5%88%97%E8%A1%A8%E5%B7%A5%E5%85%B7.exe)
+**下载**（两个仓库内容一致）：
+
+- **Gitee**：<https://gitee.com/qyh12310/playlist_tool> · [发行版](https://gitee.com/qyh12310/playlist_tool/releases) · [exe 直链](https://gitee.com/qyh12310/playlist_tool/raw/master/dist/HiFi%E6%92%AD%E6%94%BE%E5%88%97%E8%A1%A8%E5%B7%A5%E5%85%B7.exe)
+- **GitHub**（镜像）：<https://github.com/qyh12310/playlist_tool> · [exe 直链](https://github.com/qyh12310/playlist_tool/raw/main/dist/HiFi%E6%92%AD%E6%94%BE%E5%88%97%E8%A1%A8%E5%B7%A5%E5%85%B7.exe)
 
 ## 一图流
 

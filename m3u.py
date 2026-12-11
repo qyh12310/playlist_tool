@@ -52,6 +52,50 @@ def build_lines(rels, root, out_dir, mode, prefix, sep, header, extinf_map=None)
     return lines, warns
 
 
+def parse_m3u(path, card_root):
+    """读一个 m3u，把每行路径映射回「相对卡根」的形式，供界面载入后再编辑。
+    `#` 开头的行与 UNC 路径不算曲目；相对路径按 m3u 所在目录解析。"""
+    lines, src_enc = read_any(path)
+    root = os.path.abspath(card_root)
+    m3u_dir = os.path.dirname(os.path.abspath(path))
+    entries, unresolved, header = [], [], []
+    for raw in lines:
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith('#'):
+            header.append(s)
+            continue
+        if s.startswith('\\\\'):
+            unresolved.append(s)
+            continue
+        m = DRIVE_RE.match(s)
+        if m:
+            rel = s[m.end():].replace('\\', '/')
+        elif os.path.isabs(s):
+            rel = s.lstrip('\\/').replace('\\', '/')      # /music/x.flac 按卡根算
+        else:
+            full = os.path.normpath(os.path.join(m3u_dir, s.replace('/', os.sep)))
+            try:
+                rel = os.path.relpath(full, root).replace(os.sep, '/')
+            except ValueError:
+                unresolved.append(s)
+                continue
+            if rel.startswith('..'):
+                unresolved.append(s)
+                continue
+        rel = rel.strip('/')
+        if not rel:
+            unresolved.append(s)
+            continue
+        entries.append({'rel': rel, 'line': s})
+    return {'path': os.path.abspath(path), 'name': os.path.basename(path),
+            'rel': os.path.relpath(os.path.abspath(path), root).replace(os.sep, '/'),
+            'encoding': src_enc, 'count': len(entries),
+            'entries': entries, 'unresolved': unresolved, 'header': header[:6],
+            'has_extm3u': any(x.upper().startswith('#EXTM3U') for x in header)}
+
+
 def rewrite_one(path, card_root, mode, prefix, sep, encoding, backup=True):
     lines, src_enc = read_any(path)
     m3u_dir = os.path.dirname(os.path.abspath(path))

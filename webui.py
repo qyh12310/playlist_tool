@@ -111,6 +111,19 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 .revbar{background:#191d26;border-top:1px solid var(--line)}
 .revbar b{font-size:12px;color:#cfd8e8}
 .revlist{max-height:32vh;min-height:56px;flex:0 0 auto;border-top:1px solid var(--line);overflow:auto}
+.mask{position:fixed;inset:0;background:rgba(6,9,14,.66);display:none;z-index:60;align-items:center;justify-content:center}
+.mask.on{display:flex}
+.mbox{background:var(--panel);border:1px solid var(--line);border-radius:8px;min-width:min(620px,92vw);max-width:92vw;max-height:72vh;display:flex;flex-direction:column;overflow:hidden}
+.mhead{display:flex;align-items:center;gap:10px;padding:9px 12px;border-bottom:1px solid var(--line);font-size:12px;color:#cfd8e8}
+.mhead b{font-weight:600}
+.mbody{overflow:auto}
+.mrow{display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid #1b212c;cursor:pointer;font-size:12px}
+.mrow:hover{background:#1d2432}
+.mrow .nm{flex:0 0 auto;max-width:38%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e6edf9}
+.mrow .dr{flex:1;min-width:0;color:#7f8aa3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}
+.mrow .sz{flex:none;color:#8b93a7;font-size:11px}
+.plrow.miss .nm{color:#ff9b9b}
+.plrow .warn{color:#ff9b9b;font-size:11px;flex:none}
 </style></head><body>
 
 <header>
@@ -122,6 +135,7 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
   <button class="pri" id="scanBtn" onclick="loadIndex()">扫描 / 载入</button>
   <button class="ghost" id="incBtn" onclick="incScan()">增量扫描…</button>
   <button class="ghost" id="fixBtn" onclick="repairTags()">补全标签</button>
+  <button class="ghost" id="verBtn" onclick="verifyIndex()" title="逐条确认索引里的文件还在不在，剔掉已删除的">校验索引</button>
   <button class="ghost" id="reBtn" onclick="startJob('')">重建全部</button>
   <button class="ghost" id="stopBtn" onclick="stopJob()" style="display:none;color:#ff9b9b">停止</button>
   <span id="stat" class="tag">未扫描</span>
@@ -160,7 +174,9 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
       <div class="col right">
         <div class="bar">
           <b>播放列表</b> <span id="pcnt" class="badge">0 首</span>
+          <span id="loadTag" class="tag" style="display:none"></span>
           <span style="flex:1"></span>
+          <button class="ghost" onclick="m3uPick()" title="从卡上选一个已有 m3u 读进来，改完可另存或覆盖原文件">载入 m3u…</button>
           <button class="ghost" onclick="moveSel(-1)">↑</button>
           <button class="ghost" onclick="moveSel(1)">↓</button>
           <button class="ghost" onclick="sortPl()">按名排序</button>
@@ -204,6 +220,8 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
       <span style="flex:1"></span>
       <button onclick="preview()">预览</button>
       <button class="pri" onclick="save()">保存 m3u</button>
+      <button class="pri" id="ovBtn" style="display:none" onclick="save(true)"
+              title="直接写回刚才载入的那个文件，写前自动备份 .bak">覆盖原文件</button>
     </div>
     <pre id="pv">预览区：生成后的前若干行会显示在这里。</pre>
   </div>
@@ -334,6 +352,12 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
   </div>
 </div>
 
+<div class="mask" id="mask"><div class="mbox">
+  <div class="mhead"><b id="maskTitle"></b><span style="flex:1"></span>
+    <button class="ghost" onclick="closeMask()">关闭</button></div>
+  <div class="mbody" id="maskBody"></div>
+</div></div>
+
 <div class="toast" id="toast"></div>
 
 <script>
@@ -413,7 +437,8 @@ function setRoot(v){
   }
   $('#drv').value = v;
   localStorage.setItem('m3u_root', v);
-  cleanScanned = false;              // 换卡后旧结果作废，改开关不该触发重扫
+  cleanScanned = false;
+  resetLoaded();                     // 换卡后旧的 m3u 来源失效              // 换卡后旧结果作废，改开关不该触发重扫
   const vv = volRel();
   if (vv.vol) localStorage.setItem('m3u_vol', vv.vol + '|' + vv.rel);
   syncDrv2();
@@ -439,13 +464,14 @@ async function pick(target){
 
 /* ---------- 页1 ---------- */
 let curJob = null, badCache = 0, tagsLoaded = false, lastRefresh = 0;
+let loadedM3U = null;   // 从已有 m3u 载入时记下来源，用于「覆盖原文件」
 
 const fmtT = s => s < 60 ? Math.round(s) + 's'
   : Math.floor(s/60) + '分' + String(Math.round(s%60)).padStart(2,'0') + '秒';
 const countBad = () => files.filter(f => f.bad).length;
 
 function setBusy(on){
-  ['scanBtn','reBtn','incBtn','fixBtn'].forEach(id => { const el = $('#'+id); if (el) el.disabled = on; });
+  ['scanBtn','reBtn','incBtn','fixBtn','verBtn'].forEach(id => { const el = $('#'+id); if (el) el.disabled = on; });
   $('#stopBtn').style.display = on ? '' : 'none';
   $('#prog').style.display = on ? '' : 'none';
 }
@@ -458,7 +484,8 @@ function updateProg(j){
   } else {
     pct = j.total ? Math.round(j.done * 100 / j.total) : 0;
     const eta = j.done > 0 ? Math.max(0, (j.total - j.done) * j.elapsed / j.done) : 0;
-    txt = `${j.kind === 'repair' ? '补读标签' : '读取标签'} ${j.done}/${j.total} · ${pct}% · 已用 ${fmtT(j.elapsed)}`
+    const verb = j.kind === 'repair' ? '补读标签' : (j.kind === 'verify' ? '校验索引' : '读取标签');
+    txt = `${verb} ${j.done}/${j.total} · ${pct}% · 已用 ${fmtT(j.elapsed)}`
         + (j.total ? ` · 剩余约 ${fmtT(eta)}` : '')
         + (j.bad ? ` · 读不出 ${j.bad}` : '');
   }
@@ -484,7 +511,8 @@ async function loadIndex(){
   badCache = j.bad || countBad();
   const alive = new Set(files.map(f => f.rel));
   chosen = new Set([...chosen].filter(r => alive.has(r)));
-  pl = pl.filter(r => alive.has(r));
+  // 从 m3u 载入的列表可能含已删文件，保留给用户看（列表里标「缺」），不要静默吞掉
+  if (!loadedM3U) pl = pl.filter(r => alive.has(r));
   $('#stat').textContent = `${j.count} 首 · ${j.timed} 有时长 · ${j.tagged} 有曲名`
     + (badCache ? ` · ${badCache} 损坏` : '') + ` · 缓存 ${hm(j.ts)}`;
   renderFiles(); renderPl();
@@ -525,7 +553,18 @@ function tooltipDone(j){
   if (j.kind === 'repair')
     return toast(j.total ? `补全标签完成：补回 ${j.added} 首 · 用时 ${j.elapsed}s`
                          : '没有需要补全的标签（曲名/歌手/专辑都齐）', 6000);
+  if (j.kind === 'verify')
+    return toast(j.removed ? `索引校验完成：剔除 ${j.removed} 条已不存在的记录 · 剩下 ${j.count} 首 · 用时 ${j.elapsed}s`
+                           : `索引校验完成：${j.count} 首全部都在 · 用时 ${j.elapsed}s`, 6500);
   toast(`索引完成：${j.count} 首 · 用时 ${j.elapsed}s` + (j.bad ? ` · ${j.bad} 个文件读取失败` : ''), 6500);
+}
+
+async function verifyIndex(){
+  const root = $('#drv').value;
+  if (!root) return toast('先选卡根目录');
+  const j = await api('/api/verify_index', {root, workers: +($('#workers').value || 8)});
+  if (j.error) return toast(j.error);
+  curJob = j.job; tagsLoaded = true; lastRefresh = 0; setBusy(true); pollJob();
 }
 
 async function repairTags(){
@@ -621,9 +660,12 @@ function renderPl(){
     const f = byRel[rel], t = (f && f.tag) || {};
     const name = t.title || rel.split('/').pop();
     const sub = [t.artist].filter(Boolean).join('');
-    return `<div class="plrow" draggable="true" data-i="${i}" title="${esc(rel)}">
+    const miss = !f;   // 索引里没有 → 多半已删（载入旧 m3u 时会遇到）
+    return `<div class="plrow${miss ? ' miss' : ''}" draggable="true" data-i="${i}"
+      title="${esc(rel)}${miss ? '（索引里没有，可能已删除）' : ''}">
       <span class="idx">${i+1}</span>
       <span class="nm">${esc(name)}${sub?` <span class="dim2">— ${esc(sub)}</span>`:''}</span>
+      ${miss ? '<span class="warn">缺</span>' : ''}
       <button class="x" onclick="rmOne(${i})">×</button></div>`;
   }).join('');
   box.querySelectorAll('.plrow').forEach(el => {
@@ -643,7 +685,7 @@ function renderPl(){
   saveState();
 }
 function rmOne(i){ pl.splice(i,1); renderPl(); }
-function clearPl(){ if (pl.length && confirm('清空播放列表？')) { pl=[]; renderPl(); } }
+function clearPl(){ if (pl.length && confirm('清空播放列表？')) { pl=[]; resetLoaded(); renderPl(); } }
 function moveSel(d){
   if (plCursor<0 || plCursor>=pl.length) return toast('先点选一首');
   const to = plCursor + d;
@@ -678,13 +720,74 @@ async function preview(){
   $('#pv').textContent = j.lines.join('\n') + (j.lines.length>=400?'\n…':'' );
   if (j.warns && j.warns.length) toast(j.warns[0], 6000);
 }
-async function save(){
+async function save(overwrite){
   if (!pl.length) return toast('列表是空的');
-  const j = await api('/api/save', cfg());
+  const body = cfg();
+  if (overwrite){
+    if (!loadedM3U) return toast('还没有载入 m3u');
+    if (!confirm(`覆盖 ${loadedM3U.name}？\n\n会先把原文件备份成同名 .bak，再把整份内容重写。`)) return;
+    body.overwrite = loadedM3U.path;
+  }
+  const j = await api('/api/save', body);
   if (j.error) return toast(j.error);
   $('#pv').textContent = j.preview.join('\n');
-  toast(`已保存 ${j.count} 首 → ${j.path}（${j.bytes} 字节，${$('#enc').value}）　拔卡前记得先「安全弹出」`, 6500);
+  toast(`${j.overwrote ? '已覆盖' : '已保存'} ${j.count} 首 → ${j.path}（${j.bytes} 字节，${$('#enc').value}）`
+        + (j.backup ? `，原文件已备份为 ${j.backup}` : '')
+        + '　拔卡前记得先「安全弹出」', 7000);
   if (j.warns && j.warns.length) toast(j.warns[0], 6000);
+}
+
+/* ---------- 载入已有 m3u（页1） ---------- */
+let maskItems = [];
+function openMask(title, html){
+  $('#maskTitle').textContent = title;
+  $('#maskBody').innerHTML = html;
+  $('#mask').classList.add('on');
+}
+function closeMask(){ $('#mask').classList.remove('on'); }
+
+async function m3uPick(){
+  const root = $('#drv').value;
+  if (!root) return toast('先选卡根目录');
+  const j = await api('/api/find_m3u', {root});
+  if (j.error) return toast(j.error);
+  if (!j.items.length) return toast('这个目录下没有找到 .m3u / .m3u8', 5000);
+  maskItems = j.items;
+  openMask(`选择要载入的 m3u（共 ${j.items.length} 个）`,
+    j.items.map((m, i) => `
+      <div class="mrow" data-i="${i}">
+        <span class="nm">${esc(m.name)}</span>
+        <span class="dr">${esc(m.rel)}</span>
+        <span class="sz">${fmtSize(m.size)}</span>
+      </div>`).join(''));
+  $('#maskBody').querySelectorAll('.mrow').forEach(el => {
+    el.onclick = () => { const m = maskItems[+el.dataset.i]; if (m) m3uLoad(m.path); };
+  });
+}
+
+async function m3uLoad(path){
+  closeMask();
+  if (pl.length && !confirm(`当前列表里有 ${pl.length} 首，载入这个 m3u 会替换掉，继续？`)) return;
+  const j = await api('/api/m3u_load', {root: $('#drv').value, path});
+  if (j.error) return toast(j.error);
+  if (!j.count) return toast('这个文件里没有可识别的路径行');
+  pl = j.entries.map(e => e.rel);
+  loadedM3U = {path: j.path, name: j.name};
+  $('#loadTag').style.display = '';
+  $('#loadTag').textContent = `已载入 ${j.name}`;
+  $('#ovBtn').style.display = '';
+  $('#fname').value = j.name.replace(/\.m3u8?$/i, '');
+  renderPl();
+  toast(`已载入 ${j.count} 首` +
+    (j.missing ? `，其中 ${j.missing} 首文件已不存在（标红「缺」）` : '') +
+    (j.unresolved.length ? `，${j.unresolved.length} 行无法识别已跳过` : ''), 7000);
+}
+
+function resetLoaded(){
+  loadedM3U = null;
+  const t = $('#loadTag'), b = $('#ovBtn');
+  if (t) t.style.display = 'none';
+  if (b) b.style.display = 'none';
 }
 
 /* ---------- 页2 ---------- */

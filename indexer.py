@@ -59,7 +59,7 @@ def _job_new(kind, root, sub):
     job = {'id': jid, 'kind': kind, 'root': root, 'sub': sub,
            'phase': 'enum', 'found': 0, 'done': 0, 'total': 0, 'bad': 0,
            'current': '', 't0': time.time(), 't1': None, 'error': None,
-           'cancel': False, 'files': [], 'added': 0}
+           'cancel': False, 'files': [], 'added': 0, 'removed': 0}
     with JOBS_LOCK:
         JOBS[jid] = job
         for k in list(JOBS)[:-8]:
@@ -189,6 +189,87 @@ def _scan_worker(job, workers=8, with_tags=True):
 def _need_tag(f):
     t = f.get('tag') or {}
     return not t.get('title') or not t.get('artist') or not t.get('album')
+
+
+# 缺失比例上限：超过就判为「盘不对 / 卡没插好」，宁可不动索引
+VERIFY_GUARD = 0.3
+
+
+def _stat_task(full):
+    """True=在, False=确实没有, None=其它错误（权限/占用之类，不算缺失）"""
+    try:
+        os.stat(full)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
+def _verify_worker(job, workers=8):
+    """逐条 stat 索引里的文件，剔除已经不存在的；只 stat 不读内容，比读标签快得多。
+    卡没插好/盘符变了的时候，所有条目都会 stat 失败，所以必须带缺失比例保护。"""
+    root = job['root']
+    try:
+        c = load_cache(root)
+        if not c:
+            job['phase'] = 'error'
+            job['error'] = '这个目录还没有索引，先扫描一次'
+            return
+        files = c['files']
+        job['files'] = files
+        job['phase'] = 'verify'
+        job['found'] = len(files)
+        job['total'] = len(files)
+        job['removed'] = 0
+        missing, other_err = [], 0
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futs = {ex.submit(_stat_task,
+                              os.path.join(root, f['rel'].replace('/', os.sep))): f
+                    for f in files}
+            for fut in as_completed(futs):
+                f = futs[fut]
+                try:
+                    r = fut.result()
+                except Exception:
+                    r = None
+                if r is False:
+                    missing.append(f['rel'])
+                elif r is None:
+                    other_err += 1
+                job['done'] += 1
+                job['current'] = f['rel']
+                if job['cancel']:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    break
+        if job['cancel']:
+            job['phase'] = 'cancelled'
+            return
+        if not missing:
+            job['phase'] = 'done'
+            return
+        ratio = len(missing) / max(1, len(files))
+        if ratio > VERIFY_GUARD:
+            job['phase'] = 'error'
+            job['error'] = ('%d / %d 条（%.0f%%）找不到文件，超过 %.0f%% 上限——'
+                            '多半是卡没插好或盘符不对，索引未改动'
+                            % (len(missing), len(files), ratio * 100, VERIFY_GUARD * 100))
+            job['missing_sample'] = missing[:20]
+            return
+        gone = set(missing)
+        keep = [f for f in files if f['rel'] not in gone]
+        save_cache(root, keep, bad=c.get('bad', 0))
+        job['files'] = keep
+        job['removed'] = len(files) - len(keep)
+        job['missing_sample'] = missing[:20]
+        job['phase'] = 'done'
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        job['error'] = '%s: %s' % (type(e).__name__, e)
+        job['phase'] = 'error'
+    finally:
+        job['t1'] = time.time()
 
 
 def _repair_worker(job, workers=8):

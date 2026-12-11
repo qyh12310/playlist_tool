@@ -2,6 +2,7 @@
 """HTTP 服务与路由：界面取数据、扫描、保存、查重、恢复都走这里的 /api/*。"""
 import json
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -14,9 +15,9 @@ from config import APP_VERSION, TAG_WORKERS
 from core import cache_file, list_drives, load_cache, pick_folder
 from dupes import (find_duplicates, move_dupes, purge_dupes, restore_dupes,
                    review_stat)
-from indexer import JOBS, _job_new, _repair_worker, _scan_worker
-from m3u import (build_lines, find_m3u, norm_sep, read_any, rewrite_one,
-                 rewrite_one_preview, write_text)
+from indexer import JOBS, _job_new, _repair_worker, _scan_worker, _verify_worker
+from m3u import (build_lines, find_m3u, norm_sep, parse_m3u, read_any,
+                 rewrite_one, rewrite_one_preview, write_text)
 from webui import HTML
 
 class Handler(BaseHTTPRequestHandler):
@@ -99,6 +100,16 @@ class Handler(BaseHTTPRequestHandler):
                              daemon=True).start()
             return {'job': job['id']}
 
+        if path == '/api/verify_index':
+            root = d.get('root') or ''
+            if not os.path.isdir(root):
+                return {'error': '目录不存在：%s' % root}
+            job = _job_new('verify', os.path.abspath(root), '')
+            threading.Thread(target=_verify_worker,
+                             args=(job, int(d.get('workers') or TAG_WORKERS)),
+                             daemon=True).start()
+            return {'job': job['id']}
+
         if path == '/api/scan_status':
             job = JOBS.get(d.get('id') or '')
             if not job:
@@ -109,6 +120,7 @@ class Handler(BaseHTTPRequestHandler):
                     'current': job['current'],
                     'elapsed': round((job['t1'] or time.time()) - job['t0'], 1),
                     'count': len(job['files']), 'added': job['added'],
+                    'removed': job.get('removed', 0),
                     'error': job['error']}
 
         if path == '/api/scan_cancel':
@@ -209,26 +221,69 @@ class Handler(BaseHTTPRequestHandler):
             d['sep'] = (d.get('sep') or '\\')[0]
             if not os.path.isdir(root) or not rels:
                 return {'error': '缺少卡根目录或歌曲列表'}
-            out_dir = d.get('out_dir') or ''
-            out_dir = os.path.normpath(out_dir if out_dir else root)
-            if not os.path.isabs(out_dir):
-                out_dir = os.path.join(root, out_dir)
-            os.makedirs(out_dir, exist_ok=True)
-            name = (d.get('name') or 'Playlist1').strip()
-            ext = d.get('ext') or '.m3u'
-            if not name.lower().endswith(('.m3u', '.m3u8')):
-                name += ext
-            target = os.path.join(out_dir, name)
+            overwrite = (d.get('overwrite') or '').strip()
+            rn = os.path.normcase(root).rstrip(os.sep)
+            if overwrite:                      # 覆盖刚载入的那个 m3u
+                target = os.path.normpath(os.path.abspath(overwrite))
+                if not os.path.normcase(target).startswith(rn + os.sep):
+                    return {'error': '只能覆盖当前卡上的文件'}
+                if not os.path.isfile(target):
+                    return {'error': '原文件已不存在：%s' % target}
+                out_dir = os.path.dirname(target)
+            else:
+                out_dir = d.get('out_dir') or ''
+                out_dir = os.path.normpath(out_dir if out_dir else root)
+                if not os.path.isabs(out_dir):
+                    out_dir = os.path.join(root, out_dir)
+                os.makedirs(out_dir, exist_ok=True)
+                name = (d.get('name') or 'Playlist1').strip()
+                ext = d.get('ext') or '.m3u'
+                if not name.lower().endswith(('.m3u', '.m3u8')):
+                    name += ext
+                target = os.path.join(out_dir, name)
             lines, warns = build_lines(
                 rels, root, out_dir, d.get('mode', 'device'), d.get('prefix', 'A:'),
                 d.get('sep', '\\'), d.get('header', 'none'))
             if d.get('dry_run'):
                 return {'lines': lines[:400], 'warns': warns, 'target': target,
-                        'count': len(rels)}
+                        'count': len(rels),
+                        'exists': os.path.isfile(target)}
+            backup = ''
+            if os.path.isfile(target):         # 覆盖前留一份 .bak，避免手滑
+                bak = target + '.bak'
+                if not os.path.exists(bak):
+                    try:
+                        shutil.copy2(target, bak)
+                        backup = os.path.basename(bak)
+                    except OSError:
+                        pass
             size = write_text(target, lines, d.get('encoding', 'utf-8'),
                               bool(d.get('crlf', True)))
             return {'ok': True, 'path': target, 'count': len(rels),
-                    'bytes': size, 'warns': warns, 'preview': lines[:6]}
+                    'bytes': size, 'warns': warns, 'preview': lines[:6],
+                    'backup': backup, 'overwrote': bool(overwrite)}
+
+        if path == '/api/m3u_load':
+            root = os.path.abspath(d.get('root') or '')
+            p = d.get('path') or ''
+            if not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            if not os.path.isfile(p):
+                return {'error': '文件不存在：%s' % p}
+            r = parse_m3u(p, root)
+            c = load_cache(root) or {'files': []}
+            by_rel = {f['rel']: f for f in c['files']}
+            for e in r['entries']:
+                e['ok'] = os.path.isfile(os.path.join(root, e['rel'].replace('/', os.sep)))
+                f = by_rel.get(e['rel'])
+                e['indexed'] = bool(f)
+                t = (f or {}).get('tag') or {}
+                e['title'] = t.get('title') or e['rel'].split('/')[-1]
+                e['artist'] = t.get('artist') or ''
+                e['dur'] = t.get('dur') or 0
+            r['missing'] = sum(1 for e in r['entries'] if not e['ok'])
+            r['not_indexed'] = sum(1 for e in r['entries'] if not e['indexed'])
+            return r
 
         if path == '/api/rewrite':
             paths = d.get('paths') or []

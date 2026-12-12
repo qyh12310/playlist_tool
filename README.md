@@ -113,7 +113,7 @@ cache/                   索引缓存，可整目录删除，删了重建即可
 dist/                    打包产物
 ```
 
-模块之间只允许单向依赖：`config` ← `core` ← {`tags`, `indexer`, `m3u`, `dupes`} ← `server` ← `playlist_tool`。
+模块之间只允许单向依赖：`config` ← `core` ← {`tags`, `indexer`, `m3u`, `cleanup`, `dupes`} ← `server` ← `playlist_tool`。
 `webui.py` 谁都不依赖，只被 `server` 引用。改功能时按这个方向找文件就行。
 
 ## 版本

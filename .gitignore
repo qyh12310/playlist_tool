@@ -3,11 +3,21 @@ cache/
 build/
 dist/
 __pycache__/
-docs/
 *.spec
 *.log
 _dmg.json
 
+# 本地笔记 / 给 AI 看的维护手册：作者自己留，不进仓库
+docs/
+AGENTS.md
+CLAUDE.md
+
 # 备份文件
 *.bak
 *.tmp
+*.orig
+*.rej
+
+# 必须进仓库、不要加进忽略规则：
+#   README.md  LICENSE  所有 *.py  启动.bat  打包.bat  .gitignore
+# 唯一需要 `git add -f` 绕过的例外是 dist/*.exe（dist/ 整体被忽略）

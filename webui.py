@@ -123,6 +123,31 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 .mrow .dr{flex:1;min-width:0;color:#7f8aa3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}
 .mrow .sz{flex:none;color:#8b93a7;font-size:11px}
 .plrow.miss .nm{color:#ff9b9b}
+/* 按列表选歌手 / 专辑 */
+.col.left{position:relative}
+.fbar{border-top:1px solid var(--line);padding-top:6px;padding-bottom:6px}
+.fbar .hint{color:#8b93a7;font-size:11px}
+.fbtn.on{border-color:var(--acc);color:#dfe8ff;background:#1d2a44}
+.fchip{display:inline-flex;align-items:center;gap:4px;font-size:11px;background:#1d2a44;border:1px solid #2f4a7a;
+  color:#cfdfff;border-radius:10px;padding:1px 7px;max-width:280px}
+.fchip b{font-weight:600;color:#eaf1ff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:200px}
+.fchip i{cursor:pointer;font-style:normal;color:#8fa6cc;padding:0 2px}
+.fchip i:hover{color:#fff}
+.pop{position:absolute;z-index:40;background:var(--panel);border:1px solid var(--line);border-radius:8px;
+  box-shadow:0 14px 34px #000a;display:none;flex-direction:column;width:min(410px,94%);
+  max-height:min(62vh,520px);overflow:hidden}
+.pop.on{display:flex}
+.pophead{display:flex;gap:6px;align-items:center;padding:7px 8px;border-bottom:1px solid var(--line)}
+.pophead input{flex:1;min-width:0}
+.pophead select{flex:none;padding:4px 2px}
+.poplist{overflow:auto;flex:1;min-height:0}
+.poprow{display:flex;gap:8px;align-items:center;padding:5px 10px;font-size:12px;cursor:pointer;border-bottom:1px solid #1b212c}
+.poprow:hover{background:#1d2432}
+.poprow.on{background:#233050}
+.poprow .n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#dfe7f5}
+.poprow .s{flex:none;color:#6f7891;font-size:11px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.poprow .c{flex:none;color:#7f8aa3;font-size:11px;min-width:34px;text-align:right}
+.popnone{padding:20px;text-align:center;color:var(--dim);font-size:12px}
 .plrow .warn{color:#ff9b9b;font-size:11px;flex:none}
 </style></head><body>
 
@@ -161,6 +186,14 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
           <label style="color:#8b93a7;font-size:11px;display:flex;align-items:center;gap:4px">
             <input type="checkbox" id="onlybad" style="accent-color:#ff6b6b" onchange="renderFiles()">只看损坏</label>
         </div>
+        <div class="bar fbar">
+          <span class="hint">按列表选</span>
+          <button class="ghost fbtn" id="fartBtn" onclick="facetOpen('art')" title="从歌手列表里挑，不用打字">歌手 ▾</button>
+          <button class="ghost fbtn" id="falbBtn" onclick="facetOpen('alb')" title="从专辑列表里挑，不用打字">专辑 ▾</button>
+          <span id="fchips" style="display:flex;gap:6px;flex-wrap:wrap"></span>
+          <span style="flex:1"></span>
+          <button class="ghost" id="fclear" onclick="facetReset()" style="display:none">清除筛选</button>
+        </div>
         <div class="bar" style="border-top:1px solid var(--line)">
           <span id="fcnt" class="tag">0 个文件</span>
           <button class="ghost" onclick="sortFiles('name')">按文件名</button>
@@ -168,6 +201,17 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
           <button class="ghost" onclick="sortFiles('size')">按大小</button>
           <span style="flex:1"></span>
           <button class="pri" onclick="addChecked()">加入列表 →</button>
+        </div>
+        <div class="pop" id="pop">
+          <div class="pophead">
+            <input id="popq" type="text" placeholder="在列表里找…" oninput="popRender()">
+            <select id="popsort" onchange="popRender()">
+              <option value="name">按名称</option>
+              <option value="count">按数量</option>
+            </select>
+            <button class="ghost" onclick="popClose()" title="关闭">×</button>
+          </div>
+          <div class="poplist" id="poplist"></div>
         </div>
         <div class="list" id="files"><div class="empty">先选择卡根目录，点「扫描歌曲」<br>（插上卡后选对应的盘符即可，A 盘是播放器内部的叫法）</div></div>
       </div>
@@ -438,6 +482,7 @@ function setRoot(v){
   $('#drv').value = v;
   localStorage.setItem('m3u_root', v);
   cleanScanned = false;
+  facetArt = facetAlb = null; popClose(); facetSync();   // 换卡后筛选条件作废
   resetLoaded();                     // 换卡后旧的 m3u 来源失效              // 换卡后旧结果作废，改开关不该触发重扫
   const vv = volRel();
   if (vv.vol) localStorage.setItem('m3u_vol', vv.vol + '|' + vv.rel);
@@ -508,6 +553,7 @@ async function loadIndex(){
   }
   if (!j.cached || !j.count){ if (!curJob) startJob(''); return; }
   files = j.files;
+  buildFacets();                     // 歌手 / 专辑列表跟着索引重建
   badCache = j.bad || countBad();
   const alive = new Set(files.map(f => f.rel));
   chosen = new Set([...chosen].filter(r => alive.has(r)));
@@ -600,10 +646,177 @@ const hm = ts => { const d = new Date(ts*1000);
   return `${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`; };
 const mmss = s => `${Math.floor(s/60)}:${String(Math.round(s%60)).padStart(2,'0')}`;
 
+// ==== 按列表选歌手 / 专辑（外文名字打不出来时用）====
+const NOKEY = '\u0000';                       // 「无歌手 / 无专辑」这一档的内部键
+let facetArt = null, facetAlb = null;         // 当前筛选条件，null = 不限
+let popMode = 'art', popItems = [];           // popItems 是当前弹层里渲染的条目（供下标点击）
+let fArt = [], fAlbAll = [], fAlbByArt = new Map();
+
+// 歌手串切成可选的「人」：分号/顿号/feat. 分开，括号里的 (CV:xx) 去掉
+function artTokens(s){
+  return String(s || '')
+    .split(/[;；、]|\s+feat\.?\s+|\s+ft\.?\s+/i)
+    .map(x => x.replace(/[（(][^）)]*[）)]/g, '').trim())
+    .filter(Boolean);
+}
+
+function buildFacets(){
+  const am = new Map(), al = new Map(), byArt = new Map();
+  let noArt = 0, noAlb = 0;
+  for (const f of files){
+    const t = f.tag || {};
+    const toks = artTokens(t.artist);
+    if (!toks.length) noArt++;
+    toks.forEach(a => am.set(a, (am.get(a) || 0) + 1));
+    const alb = (t.album || '').trim();
+    if (alb){
+      const e = al.get(alb) || {count: 0, arts: new Set()};
+      e.count++;
+      toks.forEach(a => e.arts.add(a));
+      al.set(alb, e);
+      // 无歌手的歌也要能按「无歌手标签」这一档列专辑
+      const owners = toks.length ? toks : [NOKEY];
+      owners.forEach(a => {
+        const m = byArt.get(a) || new Map();
+        m.set(alb, (m.get(alb) || 0) + 1);
+        byArt.set(a, m);
+      });
+    } else noAlb++;
+  }
+  fArt = [...am.entries()].map(([n, c]) => ({key: n, name: n, count: c}));
+  if (noArt) fArt.push({key: NOKEY, name: '（没有歌手标签）', count: noArt});
+  fAlbAll = [...al.entries()].map(([n, e]) => ({
+    key: n, name: n, count: e.count, sub: [...e.arts].slice(0, 2).join(' / ')
+  }));
+  if (noAlb) fAlbAll.push({key: NOKEY, name: '（没有专辑标签）', count: noAlb});
+  fAlbByArt = byArt;
+  // 重扫 / 换卡后原来选的那项可能没了
+  if (facetArt && !fArt.some(x => x.key === facetArt)) facetArt = null;
+  if (facetAlb && !fAlbAll.some(x => x.key === facetAlb)) facetAlb = null;
+  facetSync();
+}
+
+const escA = s => esc(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+function facetSync(){
+  const chip = (k, v, w) => `<span class="fchip">${k}：<b title="${escA(v)}">${esc(v)}</b>` +
+    `<i onclick="facetClear('${w}')" title="去掉这个条件">×</i></span>`;
+  const out = [];
+  if (facetArt) out.push(chip('歌手', facetArt === NOKEY ? '（没有歌手标签）' : facetArt, 'art'));
+  if (facetAlb) out.push(chip('专辑', facetAlb === NOKEY ? '（没有专辑标签）' : facetAlb, 'alb'));
+  $('#fchips').innerHTML = out.join('');
+  $('#fartBtn').classList.toggle('on', !!facetArt);
+  $('#falbBtn').classList.toggle('on', !!facetAlb);
+  $('#fclear').style.display = (facetArt || facetAlb) ? '' : 'none';
+}
+
+function facetMatch(f){
+  if (!facetArt && !facetAlb) return true;
+  const t = f.tag || {};
+  if (facetArt){
+    const toks = artTokens(t.artist);
+    if (facetArt === NOKEY){ if (toks.length) return false; }
+    else if (!toks.includes(facetArt)) return false;
+  }
+  if (facetAlb){
+    const alb = (t.album || '').trim();
+    if (facetAlb === NOKEY){ if (alb) return false; }
+    else if (alb !== facetAlb) return false;
+  }
+  return true;
+}
+
+function facetOpen(mode){
+  const pop = $('#pop');
+  if (popMode === mode && pop.classList.contains('on')) return popClose();
+  popMode = mode;
+  const col = document.querySelector('.col.left').getBoundingClientRect();
+  const btn = (mode === 'art' ? $('#fartBtn') : $('#falbBtn')).getBoundingClientRect();
+  pop.style.left = Math.max(6, Math.min(btn.left - col.left, col.width - 416)) + 'px';
+  pop.style.top = Math.round(btn.bottom - col.top + 4) + 'px';
+  pop.classList.add('on');
+  $('#popq').value = '';
+  $('#popq').placeholder = (mode === 'art' ? '在歌手列表里找…' : '在专辑列表里找…');
+  popRender();
+  setTimeout(() => $('#popq').focus(), 30);
+}
+
+function popClose(){ $('#pop').classList.remove('on'); }
+
+function popRender(){
+  const q = ($('#popq').value || '').trim().toLowerCase();
+  let arr;
+  if (popMode === 'art') arr = fArt.slice();
+  else if (facetArt){
+    const m = fAlbByArt.get(facetArt) || new Map();
+    arr = [...m.entries()].map(([n, c]) => ({key: n, name: n, count: c}));
+  } else arr = fAlbAll.slice();
+  if (q) arr = arr.filter(x => x.name.toLowerCase().includes(q));
+  const byCount = $('#popsort').value === 'count';
+  arr.sort(byCount
+    ? (a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh')
+    : (a, b) => (a.key === NOKEY) - (b.key === NOKEY) || a.name.localeCompare(b.name, 'zh'));
+  popItems = arr.slice(0, 800);
+  const cur = popMode === 'art' ? facetArt : facetAlb;
+  const tip = popMode === 'alb' && facetArt
+    ? `<div class="popnone" style="padding:6px 10px;text-align:left">只列「${esc(facetArt === NOKEY ? '没有歌手标签' : facetArt)}」名下的专辑` +
+      `<i class="fchip" style="margin-left:6px"><i onclick="facetClear('art')">去掉歌手条件</i></i></div>` : '';
+  $('#poplist').innerHTML = tip + (popItems.length ? popItems.map((x, i) => `
+    <div class="poprow ${x.key === cur ? 'on' : ''}" onclick="facetPick(${i})">
+      <span class="n">${esc(x.name)}</span>
+      ${x.sub ? `<span class="s">${esc(x.sub)}</span>` : ''}
+      <span class="c">${x.count}</span>
+    </div>`).join('')
+    : '<div class="popnone">没匹配的项</div>');
+}
+
+function facetPick(i){
+  const x = popItems[i];
+  if (!x) return;
+  if (popMode === 'art'){
+    facetArt = facetArt === x.key ? null : x.key;
+    // 换了歌手，原来选的专辑若不属于他就取消
+    if (facetAlb && facetAlb !== NOKEY && !(fAlbByArt.get(facetArt) || new Map()).has(facetAlb)) facetAlb = null;
+  } else {
+    facetAlb = facetAlb === x.key ? null : x.key;
+  }
+  popClose();
+  facetSync();
+  renderFiles();
+  saveState();
+}
+
+function facetClear(which){
+  if (which === 'art') facetArt = null;
+  if (which === 'alb') facetAlb = null;
+  facetSync();
+  if ($('#pop').classList.contains('on')) popRender();
+  renderFiles();
+  saveState();
+}
+
+function facetReset(){
+  facetArt = facetAlb = null;
+  popClose();
+  facetSync();
+  renderFiles();
+  saveState();
+}
+
+document.addEventListener('click', e => {
+  const pop = $('#pop');
+  if (!pop || !pop.classList.contains('on')) return;
+  if (!e.target.isConnected) return;      // 点在弹层里，但它已被重绘（元素脱离 DOM），别当成点外面
+  if (pop.contains(e.target) || e.target.closest('#fartBtn,#falbBtn')) return;
+  popClose();
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape') popClose(); });
+
 function filtered(){
   const qs = $('#q').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const onlyBad = $('#onlybad').checked;
-  let base = onlyBad ? files.filter(f => f.bad) : files;
+  let base = (facetArt || facetAlb) ? files.filter(facetMatch) : files;
+  if (onlyBad) base = base.filter(f => f.bad);
   if (!qs.length) return base;
   return base.filter(f => { const t = f.tag || {};
     const s = (f.name+' '+f.dir+' '+(t.title||'')+' '+(t.artist||'')+' '+(t.album||'')).toLowerCase();

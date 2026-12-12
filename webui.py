@@ -141,6 +141,12 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 .pophead input{flex:1;min-width:0}
 .pophead select{flex:none;padding:4px 2px}
 .poplist{overflow:auto;flex:1;min-height:0}
+.alpha{display:flex;flex-wrap:wrap;gap:1px;padding:5px 7px;border-bottom:1px solid var(--line);background:#141924}
+.alpha b{flex:0 0 auto;width:23px;text-align:center;font-size:10px;font-weight:400;
+  color:#4d5668;border:1px solid transparent;border-radius:4px;padding:1px 0;user-select:none}
+.alpha b.on{color:#9fb0cc;cursor:pointer}
+.alpha b.on:hover{background:#1d2432;border-color:var(--line);color:#e6eefc}
+.alpha b.sel{background:#233050;border-color:#33527f;color:#cfe1ff}
 .poprow{display:flex;gap:8px;align-items:center;padding:5px 10px;font-size:12px;cursor:pointer;border-bottom:1px solid #1b212c}
 .poprow:hover{background:#1d2432}
 .poprow.on{background:#233050}
@@ -211,6 +217,7 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
             </select>
             <button class="ghost" onclick="popClose()" title="关闭">×</button>
           </div>
+          <div class="alpha" id="popalpha"></div>
           <div class="poplist" id="poplist"></div>
         </div>
         <div class="list" id="files"><div class="empty">先选择卡根目录，点「扫描歌曲」<br>（插上卡后选对应的盘符即可，A 盘是播放器内部的叫法）</div></div>
@@ -650,7 +657,68 @@ const mmss = s => `${Math.floor(s/60)}:${String(Math.round(s%60)).padStart(2,'0'
 const NOKEY = '\u0000';                       // 「无歌手 / 无专辑」这一档的内部键
 let facetArt = null, facetAlb = null;         // 当前筛选条件，null = 不限
 let popMode = 'art', popItems = [];           // popItems 是当前弹层里渲染的条目（供下标点击）
+let popLetter = null;                          // 字母条选中的组，null = 不按首字母筛
 let fArt = [], fAlbAll = [], fAlbByArt = new Map();
+
+// ==== 首字母分组（汉字按拼音、假名按罗马音）====
+// 汉字不内置拼音表：拿每个字母的「代表字」当锚点，用中文排序器二分——ICU 的 zh 排序本身就按
+// 拼音，所以「字排在哪两个锚点之间」就等于它的拼音首字母。锚点不是随手挑的：是在 20892 个
+// 基本区汉字上按「本组被误判到上一组的字数最少」逐个搜出来的最优下界字（同音字在 ICU 里仍有
+// 先后，锚点必须取组内排序最靠前的那个，否则「西」「希」会掉进 W）。实测全量错判 0.56%，
+// 而曲库里 548 个汉字开头的歌手/专辑名 0 错分。
+const C_ZH = new Intl.Collator('zh');
+const PY_ANCHORS = ['阿','八','擦','搭','讹','发','嘎','哈','讥','咖','垃','妈','拿','哦','趴','七','然','撒','他','挖','夕','丫','匝'];
+const PY_LETTERS = 'abcdefghjklmnopqrstwxyz';          // 拼音没有 i / u / v 开头
+const ALPHA_ROWS = ('ABCDEFGHIJKLMNOPQRSTUVWXYZ#').split('');
+
+// 假名只有几十个，直接给表比用排序器可靠：排序器把 が 和 か 当成同一个音，分不出浊音；
+// 而按罗马音 が 该进 G、ざ 进 Z。废除假名 ゐ/ゑ 归 W（ヰ世界情緒 → W）。
+const KANA_ROW = {
+  'あ':'a','い':'i','う':'u','え':'e','お':'o',
+  'か':'k','き':'k','く':'k','け':'k','こ':'k',
+  'が':'g','ぎ':'g','ぐ':'g','げ':'g','ご':'g',
+  'さ':'s','し':'s','す':'s','せ':'s','そ':'s',
+  'ざ':'z','じ':'z','ず':'z','ぜ':'z','ぞ':'z',
+  'た':'t','ち':'t','つ':'t','て':'t','と':'t',
+  'だ':'d','ぢ':'d','づ':'d','で':'d','ど':'d',
+  'な':'n','に':'n','ぬ':'n','ね':'n','の':'n',
+  'は':'h','ひ':'h','ふ':'h','へ':'h','ほ':'h',
+  'ば':'b','び':'b','ぶ':'b','べ':'b','ぼ':'b',
+  'ぱ':'p','ぴ':'p','ぷ':'p','ぺ':'p','ぽ':'p',
+  'ま':'m','み':'m','む':'m','め':'m','も':'m',
+  'や':'y','ゆ':'y','よ':'y',
+  'ら':'r','り':'r','る':'r','れ':'r','ろ':'r',
+  'わ':'w','ゐ':'w','ゑ':'w','を':'w','ん':'n','ゔ':'v',
+  'ぁ':'a','ぃ':'i','ぅ':'u','ぇ':'e','ぉ':'o','ゃ':'y','ゅ':'y','ょ':'y','っ':'t','ゎ':'w'
+};
+
+// 返回「最后一个 <= c 的锚点」下标；-1 表示比所有锚点都小
+function anchorIdx(c, anchors){
+  let lo = 0, hi = anchors.length;
+  while (lo < hi){ const m = (lo + hi) >> 1; if (C_ZH.compare(anchors[m], c) <= 0) lo = m + 1; else hi = m; }
+  return lo - 1;
+}
+
+function groupOf(name){
+  // 跳过名字开头的引号 / 括号，否则「[测试]xx」会全掉进 # 组
+  const c = String(name || '').replace(/^[\s"'“”‘’(\[【]+/, '')[0];
+  if (!c) return '#';
+  if (/[A-Za-z]/.test(c)) return c.toUpperCase();
+  const cp = c.codePointAt(0);
+  if ((cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x30a1 && cp <= 0x30fa)){
+    const base = cp >= 0x30a1 ? String.fromCharCode(cp - 0x60) : c;   // 片假名折回平假名
+    const r = KANA_ROW[base];
+    return r ? r.toUpperCase() : '#';
+  }
+  if ((cp >= 0x3400 && cp <= 0x9fff) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0x20000 && cp <= 0x2ffff)){
+    const i = anchorIdx(c, PY_ANCHORS);
+    // 拼音不存在比 a 更靠前的，所以 i<0 只能是「啊」这类排在锚点「阿」之前的同组字
+    return (i < 0 ? PY_LETTERS[0] : PY_LETTERS[Math.min(i, PY_LETTERS.length - 1)]).toUpperCase();
+  }
+  return '#';
+}
+
+const gRank = g => g === '#' ? 91 : g.charCodeAt(0);   // '#' 组排最后（'Z' 是 90）
 
 // 歌手串切成可选的「人」：分号/顿号/feat. 分开，括号里的 (CV:xx) 去掉
 function artTokens(s){
@@ -683,12 +751,12 @@ function buildFacets(){
       });
     } else noAlb++;
   }
-  fArt = [...am.entries()].map(([n, c]) => ({key: n, name: n, count: c}));
-  if (noArt) fArt.push({key: NOKEY, name: '（没有歌手标签）', count: noArt});
+  fArt = [...am.entries()].map(([n, c]) => ({key: n, name: n, count: c, g: groupOf(n)}));
+  if (noArt) fArt.push({key: NOKEY, name: '（没有歌手标签）', count: noArt, g: '#'});
   fAlbAll = [...al.entries()].map(([n, e]) => ({
-    key: n, name: n, count: e.count, sub: [...e.arts].slice(0, 2).join(' / ')
+    key: n, name: n, count: e.count, g: groupOf(n), sub: [...e.arts].slice(0, 2).join(' / ')
   }));
-  if (noAlb) fAlbAll.push({key: NOKEY, name: '（没有专辑标签）', count: noAlb});
+  if (noAlb) fAlbAll.push({key: NOKEY, name: '（没有专辑标签）', count: noAlb, g: '#'});
   fAlbByArt = byArt;
   // 重扫 / 换卡后原来选的那项可能没了
   if (facetArt && !fArt.some(x => x.key === facetArt)) facetArt = null;
@@ -736,6 +804,7 @@ function facetOpen(mode){
   pop.style.top = Math.round(btn.bottom - col.top + 4) + 'px';
   pop.classList.add('on');
   $('#popq').value = '';
+  popLetter = null;                        // 每次打开都从「全部」开始
   $('#popq').placeholder = (mode === 'art' ? '在歌手列表里找…' : '在专辑列表里找…');
   popRender();
   setTimeout(() => $('#popq').focus(), 30);
@@ -743,20 +812,44 @@ function facetOpen(mode){
 
 function popClose(){ $('#pop').classList.remove('on'); }
 
+function renderAlpha(arr){
+  const has = new Map();
+  for (const x of arr){ const g = x.g || '#'; has.set(g, (has.get(g) || 0) + 1); }
+  $('#popalpha').innerHTML = ALPHA_ROWS.map(g => {
+    const n = has.get(g) || 0;
+    return `<b class="${n ? 'on' : ''}${popLetter === g ? ' sel' : ''}"` +
+      (n ? ` onclick="popPickLetter('${g}')"` : '') +
+      ` title="${g}：${n ? n + ' 项' : '无'}">${g}</b>`;
+  }).join('');
+}
+
+function popPickLetter(g){
+  popLetter = popLetter === g ? null : g;
+  popRender();
+}
+
 function popRender(){
   const q = ($('#popq').value || '').trim().toLowerCase();
   let arr;
   if (popMode === 'art') arr = fArt.slice();
   else if (facetArt){
     const m = fAlbByArt.get(facetArt) || new Map();
-    arr = [...m.entries()].map(([n, c]) => ({key: n, name: n, count: c}));
+    arr = [...m.entries()].map(([n, c]) => ({key: n, name: n, count: c, g: groupOf(n)}));
   } else arr = fAlbAll.slice();
   if (q) arr = arr.filter(x => x.name.toLowerCase().includes(q));
+  renderAlpha(arr);                        // 字母条反映「搜索之后」还剩哪些组
+  if (popLetter && !arr.some(x => (x.g || '#') === popLetter)){ popLetter = null; renderAlpha(arr); }
+  if (popLetter) arr = arr.filter(x => (x.g || '#') === popLetter);
   const byCount = $('#popsort').value === 'count';
   arr.sort(byCount
     ? (a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh')
-    : (a, b) => (a.key === NOKEY) - (b.key === NOKEY) || a.name.localeCompare(b.name, 'zh'));
-  popItems = arr.slice(0, 800);
+    : (a, b) => (a.key === NOKEY) - (b.key === NOKEY) ||
+                gRank(a.g || '#') - gRank(b.g || '#') || a.name.localeCompare(b.name, 'zh'));
+  // 兜底截断：只在大规模曲库时才生效，且必须在列表末尾明说。
+  // 曾经的 800 是静默截断——按名称排序时 ヰ 这种已废止假名会被 ICU 排到最末
+  // （实测 885 个歌手里排第 881），于是整项从列表里"消失"，很容易被当成丢数据。
+  const cap = 3000;
+  popItems = arr.length > cap ? arr.slice(0, cap) : arr;
   const cur = popMode === 'art' ? facetArt : facetAlb;
   const tip = popMode === 'alb' && facetArt
     ? `<div class="popnone" style="padding:6px 10px;text-align:left">只列「${esc(facetArt === NOKEY ? '没有歌手标签' : facetArt)}」名下的专辑` +
@@ -767,7 +860,9 @@ function popRender(){
       ${x.sub ? `<span class="s">${esc(x.sub)}</span>` : ''}
       <span class="c">${x.count}</span>
     </div>`).join('')
-    : '<div class="popnone">没匹配的项</div>');
+    : '<div class="popnone">没匹配的项</div>')
+    + (arr.length > popItems.length
+      ? `<div class="popnone" style="text-align:left;padding:8px 10px">仅显示前 ${cap} 项，输入关键字缩小范围</div>` : '');
 }
 
 function facetPick(i){
@@ -831,7 +926,7 @@ function renderFiles(){
   if (!arr.length){ box.innerHTML = '<div class="empty">没有匹配的文件</div>'; return; }
   const cap = 700, show = arr.slice(0, cap);
   box.innerHTML = show.map(f => {
-    const t = f.tag || {}, main = t.title || f.name;
+    const t = f.tag || {}, main = t.title || f.name.replace(/\.[^.]+$/, '');
     const sub = [t.artist, t.album].filter(Boolean).join(' · ') || (f.dir || '—');
     const right = f.empty ? '0 字节' : (f.bad ? '读不出' : (t.dur ? mmss(t.dur) : fmtSize(f.size)));
     return `

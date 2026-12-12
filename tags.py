@@ -37,15 +37,26 @@ def _vorbis(body):
     return d
 
 
+def _all_q(v):
+    """整段都是问号：抓轨软件（EAC 之类）字符集设错时会把日文写成 '?'，这种值等于没写。
+
+    例如「あなたに逢いたい」的 INAM 存成了 3f 3f 3f ... —— 源文件里的信息已经丢了，
+    清空后界面会回退显示文件名，至少还能认出来。
+    """
+    s = (v or '').replace(' ', '') if isinstance(v, str) else ''
+    return len(s) >= 2 and set(s) == {'?'}
+
+
 def _norm(v, out=None):
     u = {str(k).upper(): (val or '') for k, val in (v or {}).items()}
     out = out or {}
-    return {
+    res = {
         'title': (u.get('TITLE') or out.get('title') or '').strip(),
         'artist': (u.get('ARTIST') or u.get('ALBUMARTIST') or out.get('artist') or '').strip(),
         'album': (u.get('ALBUM') or out.get('album') or '').strip(),
         'track': (u.get('TRACKNUMBER') or u.get('TRACK') or out.get('track') or '').strip(),
     }
+    return {k: ('' if _all_q(x) else x) for k, x in res.items()}
 
 
 def _id3_text(b):
@@ -198,6 +209,29 @@ def _dec_legacy(b):
     return best
 
 
+def _dec_octet(raw):
+    """没有编码声明的字节串（RIFF INFO 这类）：UTF-8 严格解优先，失败再按本地编码挑。
+
+    比 _dec_legacy 宽松：此处 UTF-8 已被证实解不通，这本身就是强信号，不必再靠
+    「连续高位字符 >= 3」判断乱码——否则「月」(d4 c2) 这种两字节中文会被直接放过。
+    """
+    try:
+        return raw.decode('utf-8').strip()
+    except UnicodeDecodeError:
+        pass
+    best = raw.decode('latin-1', 'replace').strip()
+    score = _cjk(best)
+    for enc in ('gb18030', 'shift_jis'):
+        try:
+            t = raw.decode(enc).strip()
+        except UnicodeDecodeError:
+            continue
+        sc = _cjk(t)
+        if sc > score:
+            best, score = t, sc
+    return best
+
+
 def _cjk(s):
     """全角假名/汉字算正向分，半角片假名（通常是乱码迹象）算负分"""
     n = sum(1 for c in s if '\u3040' <= c <= '\u30ff' or '\u4e00' <= c <= '\u9fff')
@@ -341,7 +375,11 @@ def _tags_wav(path):
                         k, vl = blob[q:q + 4], int.from_bytes(blob[q + 4:q + 8], 'little')
                         if vl <= 0:
                             break
-                        val = blob[q + 8:q + 8 + vl].split(b'\x00')[0].decode('utf-8', 'replace').strip()
+                        raw = blob[q + 8:q + 8 + vl].split(b'\x00')[0]
+                        # RIFF INFO 没有编码声明（不像 Vorbis/APE 规范就是 UTF-8），
+                        # 抓轨工具写本地编码很常见：比如「ヰ世界情緒」→ a5 f0 ca c0 bd e7 c7 e9 be 77，
+                        # 按 UTF-8 解就成了 8 个问号；「月」→ d4 c2 同样。
+                        val = _dec_octet(raw)
                         k = k.decode('latin-1')
                         if k == 'INAM' and val and not out.get('title'):
                             out['title'] = val
@@ -565,7 +603,8 @@ def _tags_mp4(path):
 def read_tags(path, strict=False):
     """strict=True 时把 OSError（文件损坏/读不到）抛出去，便于统计坏文件"""
     ext = os.path.splitext(path)[1].lower()
-    try:
+
+    def _pick():
         if ext == '.flac':
             return _tags_flac(path)
         if ext in ('.mp3',):
@@ -584,9 +623,15 @@ def read_tags(path, strict=False):
             return _tags_dff(path)
         if ext in ('.ape', '.wv', '.mka'):
             return _tags_ape(path)
+        return {}
+
+    try:
+        t = _pick()
     except OSError:
         if strict:
             raise
+        t = {}
     except Exception:
-        pass
-    return {}
+        t = {}
+    # 统一出口：全是问号的字段视为没写（_tags_wav 这类不走 _norm 的也要覆盖到）
+    return {k: ('' if _all_q(v) else v) for k, v in t.items()}

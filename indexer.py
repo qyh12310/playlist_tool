@@ -5,7 +5,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from config import AUDIO_EXTS, SKIP_DIRS
+from config import AUDIO_EXTS, SKIP_DIRS, TAG_VER
 from core import _sort_files, load_cache, natural_key, save_cache
 from tags import read_tags
 
@@ -96,9 +96,11 @@ def _merge_save(root, sub, entries, bad):
         keep = [f for f in old['files'] if not f['rel'].startswith(pref)]
         merged = keep + entries
         _sort_files(merged)
+        # 增量只重读了这次新扫的那部分，旧条目还是老解析器的结果 → 不动 tagver
         save_cache(root, merged, bad=bad)
         return len(entries) - len([f for f in old['files'] if f['rel'].startswith(pref)])
-    save_cache(root, entries, bad=bad)
+    # 整卡重建：所有标签都是当前解析器读出来的，标记为当前版本
+    save_cache(root, entries, bad=bad, tagver=TAG_VER)
     return len(entries)
 
 
@@ -263,6 +265,61 @@ def _verify_worker(job, workers=8):
         job['removed'] = len(files) - len(keep)
         job['missing_sample'] = missing[:20]
         job['phase'] = 'done'
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        job['error'] = '%s: %s' % (type(e).__name__, e)
+        job['phase'] = 'error'
+    finally:
+        job['t1'] = time.time()
+
+
+def _retag_worker(job, workers=8):
+    """重读**所有**条目的标签，但不重新遍历目录 —— 比「重建全部」省掉扫描那一段。
+
+    用途：标签解析器升级后（缓存里的 tagver 比当前低），把旧解析结果换掉。
+    这里以解析器为准整体替换 tag：解析器说没有就是没有（比如清空的全问号字段），
+    不像「补全标签」那样只补缺失字段。"""
+    root = job['root']
+    try:
+        c = load_cache(root)
+        if not c:
+            job['phase'] = 'error'
+            job['error'] = '这个目录还没有索引，先扫描一次'
+            return
+        files = c['files']
+        need = [f for f in files if not f.get('empty')]
+        job['files'] = files
+        job['phase'] = 'tags'
+        job['found'] = len(files)
+        job['total'] = len(need)
+        changed = 0
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futs = {ex.submit(_tag_task, os.path.join(root, f['rel'].replace('/', os.sep))): f
+                    for f in need}
+            for fut in as_completed(futs):
+                f = futs[fut]
+                try:
+                    tags, _ok = fut.result()
+                except Exception:
+                    tags = {}
+                new = {k: v for k, v in (tags or {}).items() if v}
+                old = f.get('tag') or {}
+                if new != {k: v for k, v in old.items() if v}:
+                    changed += 1
+                if new:
+                    f['tag'] = new
+                elif old:
+                    f['tag'] = {}
+                job['done'] += 1
+                job['current'] = f['rel']
+                if job['cancel']:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    break
+        job['added'] = changed
+        if not job['cancel']:
+            save_cache(root, files, bad=c.get('bad', 0), tagver=TAG_VER)
+        job['phase'] = 'cancelled' if job['cancel'] else 'done'
     except Exception as e:
         import traceback
         traceback.print_exc()

@@ -18,6 +18,7 @@ HiFi 播放器播放列表工具  (纯 Python 标准库，无第三方依赖)
   server.py    HTTP 路由（/api/*）
   playlist_tool.py  入口：参数、启动服务、自检
 """
+import json
 import os
 import shutil
 import sys
@@ -94,22 +95,45 @@ def _duptest():
     return 0 if not fail else 1
 
 
+def _port_busy(port):
+    """端口上有没有人在听。
+    不能靠 bind 报错来判断：ThreadingHTTPServer 的 allow_reuse_address 是开的，
+    Windows 下第二个进程照样能绑上同一个端口，于是会出现「两个实例各绑一遍、
+    浏览器连到哪个全看运气」——表现出来就是「改了代码却没生效」。"""
+    import socket
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _is_ours(url):
+    """占用端口的是不是本工具：/api/drives 是本工具独有的接口"""
+    try:
+        import urllib.request
+        with urllib.request.urlopen(url + 'api/drives', timeout=1.5) as r:
+            return 'drives' in json.loads(r.read().decode('utf-8'))
+    except Exception:
+        return False
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == '--selftest':
         return selftest()
     if len(sys.argv) > 1 and sys.argv[1] == '--duptest':
         return _duptest()
     url = 'http://127.0.0.1:%d/' % PORT
-    try:
-        srv = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
-    except OSError as e:
-        # 已经在跑了（重复双击）：直接把浏览器指过去，不要抛错误
-        if getattr(e, 'errno', None) in (48, 98, 10048) or 'address' in str(e).lower() or '10048' in str(e):
+    if _port_busy(PORT):
+        if _is_ours(url):
             print('  已经在运行了，直接打开： %s' % url)
-            webbrowser.open(url)
-            time.sleep(2)
+            if '--no-open' not in sys.argv:
+                webbrowser.open(url)
+            time.sleep(1)
             return
-        raise
+        print('  端口 %d 被别的程序占用了，关掉它再启动。' % PORT)
+        return
+    srv = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
     print('  HiFi 播放列表工具 v%s  ->  %s' % (APP_VERSION, url))
     print('  索引缓存目录： %s' % CACHE_DIR)
     print('  关闭这个窗口即停止。')

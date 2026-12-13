@@ -50,6 +50,8 @@ button:disabled{opacity:.4;cursor:not-allowed}
 .row .dr{color:var(--dim);font-size:11px;max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;text-align:right}
 .row .sz{color:#6f7891;font-size:11px;width:56px;text-align:right;flex:none}
 .row .sb{color:var(--dim);font-size:11px;max-width:44%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}
+.row .play{flex:none;color:#5c6579;font-size:11px;cursor:pointer;padding:0 3px;line-height:1}
+.row .play:hover{color:var(--acc)}
 .dim2{color:#6f7891;font-size:11px}
 .plrow{display:flex;gap:8px;align-items:center;padding:5px 10px;border-bottom:1px solid #1d2129;cursor:grab}
 .plrow:hover{background:#20252f}
@@ -73,6 +75,24 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 .hint{color:#6f7891;font-size:11px;padding:0 10px 8px}
 .ver{font-size:11px;color:#6f7891;font-weight:400;margin-left:2px}
 .kbd{background:#262b36;padding:0 4px;border-radius:3px;border:1px solid #333a4a;font-size:11px}
+/* 顶部「更多」菜单：增量扫描 / 补全标签 / 校验索引 / 重建全部收在这里 */
+.more{position:relative}
+.menu{position:absolute;right:0;top:100%;margin-top:5px;background:#1b1f28;border:1px solid var(--line);
+  border-radius:6px;min-width:196px;padding:4px;display:none;z-index:40;box-shadow:0 10px 28px #0009}
+.menu.on{display:block}
+.menu .mi{padding:7px 10px;border-radius:4px;cursor:pointer;font-size:12px;white-space:nowrap}
+.menu .mi:hover{background:#243348}
+.menu .mi span{display:block;color:#6f7891;font-size:10px;margin-top:2px}
+.menu .mi.off{opacity:.35;pointer-events:none}
+/* 页5 统计：一行一条，中间一条按比例的细条 */
+.srow{display:flex;gap:10px;align-items:center;padding:6px 12px;border-bottom:1px solid #1d2129;font-size:12px}
+.srow:hover{background:#1b2029}
+.srow .rk{flex:none;width:26px;text-align:right;color:var(--dim);font-size:11px}
+.srow .nm{flex:none;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.srow .sbar{flex:1;min-width:46px;height:6px;background:#1b2029;border-radius:3px;overflow:hidden}
+.srow .sbar i{display:block;height:100%;background:var(--acc);opacity:.5}
+.srow .vl{flex:none;min-width:62px;text-align:right;color:#9dc0ff;font-size:11px}
+.srow .ex{flex:none;color:#6f7891;font-size:11px;max-width:32%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 .dgroup{border:1px solid var(--line);border-radius:8px;margin:8px 0;background:#171b23;overflow:hidden}
 .dghead{display:flex;align-items:center;gap:8px;padding:8px 10px;background:#1b2029;border-bottom:1px solid var(--line);cursor:pointer}
@@ -174,12 +194,20 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
   <button class="ghost" onclick="refreshDrives()">刷新盘符</button>
   <button class="ghost" onclick="pick('')">浏览…</button>
   <button class="pri" id="scanBtn" onclick="loadIndex()">扫描 / 载入</button>
-  <button class="ghost" id="incBtn" onclick="incScan()">增量扫描…</button>
-  <button class="ghost" id="fixBtn" onclick="repairTags()">补全标签</button>
-  <button class="ghost" id="verBtn" onclick="verifyIndex()" title="逐条确认索引里的文件还在不在，剔掉已删除的">校验索引</button>
-  <button class="ghost" id="reBtn" onclick="startJob('')">重建全部</button>
+  <div class="more" id="more">
+    <button class="ghost" id="moreBtn" onclick="toggleMore(event)" title="不常用的索引维护操作">更多 ▾</button>
+    <div class="menu" id="moreMenu">
+      <div class="mi" id="incBtn" onclick="incScan()">增量扫描…<span>只补这次新加的文件</span></div>
+      <div class="mi" id="fixBtn" onclick="repairTags()">补全标签<span>重读还没有标签的曲目</span></div>
+      <div class="mi" id="retagBtn" onclick="retagAll()">重读标签<span>解析逻辑更新后用：全部重读，不扫目录</span></div>
+      <div class="mi" id="verBtn" onclick="verifyIndex()">校验索引<span>剔掉卡上已删除的条目</span></div>
+      <div class="mi" id="reBtn" onclick="startJob('')">重建全部<span>重读每首歌的标签，最慢</span></div>
+    </div>
+  </div>
   <button class="ghost" id="stopBtn" onclick="stopJob()" style="display:none;color:#ff9b9b">停止</button>
   <span id="stat" class="tag">未扫描</span>
+  <span id="tagstale" class="tag" style="display:none;cursor:pointer" onclick="retagAll()"
+    title="这份索引是旧版标签解析器写的，点这里重读全部标签（不重新扫目录，比「重建全部」快）">标签待更新</span>
 </header>
 <div class="prog" id="prog" style="display:none"><div class="progfill" id="progfill"></div><span id="progtxt"></span></div>
 
@@ -188,6 +216,7 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
   <div class="tab" data-p="p2">② 修复已有 m3u（改盘符）</div>
   <div class="tab" data-p="p3">③ 查重复</div>
   <div class="tab" data-p="p4">④ 清理空文件夹</div>
+  <div class="tab" data-p="p5">⑤ 统计</div>
 </div>
 
 <div class="wrap">
@@ -413,6 +442,21 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
       <div class="list revlist" id="tlist"></div>
     </div>
   </div>
+
+  <!-- ================= 页5 统计 ================= -->
+  <div class="page" id="p5">
+    <div class="bar">
+      <b>索引统计</b>
+      <span id="stSum" class="tag">还没有载入索引</span>
+      <span style="flex:1"></span>
+      <button class="ghost on" data-st="art" onclick="setStat('art')">歌手 Top 20</button>
+      <button class="ghost" data-st="alb" onclick="setStat('alb')">专辑 Top 20</button>
+      <button class="ghost" data-st="ext" onclick="setStat('ext')">格式分布</button>
+      <button class="ghost" data-st="big" onclick="setStat('big')">最大的文件</button>
+      <button class="ghost" data-st="dir" onclick="setStat('dir')">目录 Top 20</button>
+    </div>
+    <div class="list" id="statBody"><div class="empty">先在页① 选卡根目录并「扫描 / 载入」</div></div>
+  </div>
 </div>
 
 <div class="mask" id="mask"><div class="mbox">
@@ -538,10 +582,31 @@ const fmtT = s => s < 60 ? Math.round(s) + 's'
 const countBad = () => files.filter(f => f.bad).length;
 
 function setBusy(on){
-  ['scanBtn','reBtn','incBtn','fixBtn','verBtn'].forEach(id => { const el = $('#'+id); if (el) el.disabled = on; });
+  // 四个维护操作收在「更多」菜单里，是 div 不收 disabled，所以统一用 .off 类挡点击
+  ['scanBtn','moreBtn'].forEach(id => { const el = $('#'+id); if (el) el.disabled = on; });
+  document.querySelectorAll('#moreMenu .mi').forEach(el => el.classList.toggle('off', on));
+  if (on) moreClose();
+  const ts = $('#tagstale');
+  if (ts) ts.style.pointerEvents = on ? 'none' : '';
   $('#stopBtn').style.display = on ? '' : 'none';
   $('#prog').style.display = on ? '' : 'none';
 }
+
+function toggleMore(e){
+  e.stopPropagation();
+  const m = $('#moreMenu');
+  m.classList.toggle('on');
+}
+function moreClose(){ $('#moreMenu').classList.remove('on'); }
+document.addEventListener('click', e => {
+  const m = $('#moreMenu');
+  if (!m || !m.classList.contains('on')) return;
+  if (!e.target.isConnected) return;
+  if (m.contains(e.target) || e.target.closest('#moreBtn') || e.target.closest('#more')) return;
+  moreClose();
+});
+// 点菜单里的任何一项后自动收起（onclick 里也会调 moreClose，这里兜底）
+$('#moreMenu').addEventListener('click', e => { if (e.target.closest('.mi')) setTimeout(moreClose, 0); });
 
 function updateProg(j){
   let pct, txt;
@@ -583,6 +648,15 @@ async function loadIndex(){
   if (!loadedM3U) pl = pl.filter(r => alive.has(r));
   $('#stat').textContent = `${j.count} 首 · ${j.timed} 有时长 · ${j.tagged} 有曲名`
     + (badCache ? ` · ${badCache} 损坏` : '') + ` · 缓存 ${hm(j.ts)}`;
+  // 缓存是旧版解析器写的 → 挂个提示，让用户决定什么时候重读（不强制）
+  const stale = j.tagver !== undefined && j.tagver < j.tagver_now;
+  const st = $('#tagstale');
+  if (st){
+    st.style.display = stale ? '' : 'none';
+    st.style.color = '#ffd479';
+    st.style.borderColor = '#5a4a22';
+    st.textContent = '标签待更新';
+  }
   renderFiles(); renderPl();
 }
 
@@ -621,6 +695,8 @@ function tooltipDone(j){
   if (j.kind === 'repair')
     return toast(j.total ? `补全标签完成：补回 ${j.added} 首 · 用时 ${j.elapsed}s`
                          : '没有需要补全的标签（曲名/歌手/专辑都齐）', 6000);
+  if (j.kind === 'retag')
+    return toast(`标签已重读：${j.total} 首里有 ${j.added} 首发生变化 · 用时 ${j.elapsed}s`, 6500);
   if (j.kind === 'verify')
     return toast(j.removed ? `索引校验完成：剔除 ${j.removed} 条已不存在的记录 · 剩下 ${j.count} 首 · 用时 ${j.elapsed}s`
                            : `索引校验完成：${j.count} 首全部都在 · 用时 ${j.elapsed}s`, 6500);
@@ -641,6 +717,19 @@ async function repairTags(){
   const j = await api('/api/repair_tags', {root, workers: +($('#workers').value || 8)});
   if (j.error) return toast(j.error);
   curJob = j.job; tagsLoaded = false; lastRefresh = 0; setBusy(true); pollJob();
+}
+
+// 标签解析器更新后，把索引里所有条目的标签重读一遍（不重新遍历目录）
+async function retagAll(){
+  const root = $('#drv').value;
+  if (!root) return toast('先选卡根目录');
+  if (!files.length) return toast('先载入索引');
+  if (!confirm('重读全部 ' + files.length + ' 首的标签？\n\n'
+    + '只重新打开每个文件读标签头，不改动音频文件本身，也不重新遍历目录，'
+    + '所以比「重建全部」快。读完索引里的曲名/歌手/时长会以当前解析逻辑为准。')) return;
+  const j = await api('/api/retag', {root, workers: +($('#workers').value || 8)});
+  if (j.error) return toast(j.error);
+  curJob = j.job; tagsLoaded = true; lastRefresh = 0; setBusy(true); pollJob();
 }
 
 async function stopJob(){
@@ -998,6 +1087,8 @@ function renderFiles(){
       <input type="checkbox" ${chosen.has(f.rel)?'checked':''} onclick="event.stopPropagation();toggle(this.dataset.rel,this.checked)" data-rel="${esc(f.rel)}">
       <span class="nm">${esc(main)}${f.bad?`<span class="badmark">${f.empty?'空文件':'损坏'}</span>`:''}</span>
       <span class="sb">${esc(sub)}</span>
+      ${f.empty ? '' : `<span class="play" data-rel="${esc(f.rel)}" title="用系统默认播放器打开"
+        onclick="event.stopPropagation();playIt(this.dataset.rel)">▶</span>`}
       <span class="sz" ${f.bad?'style="color:#ff6b6b"':''}>${right}</span>
     </div>`; }).join('')
     + (arr.length>cap ? `<div class="empty">仅显示前 ${cap} 条，输入关键字继续缩小范围</div>` : '');
@@ -1015,6 +1106,99 @@ function sortFiles(k){
 function addOne(rel){
   if (pl.includes(rel)) return toast('已在列表里');
   pl.push(rel); renderPl();
+}
+async function playIt(rel){
+  const j = await api('/api/play', {root: $('#drv').value, rel});
+  if (j.error) toast('打不开：' + j.error, 4000);
+}
+
+/* ---------- 页5 统计（全部在前端算，不再读盘） ---------- */
+let statMode = 'art';
+const STAT_TOP = 20;
+
+function setStat(m){
+  statMode = m;
+  document.querySelectorAll('[data-st]').forEach(b => b.classList.toggle('on', b.dataset.st === m));
+  renderStat();
+}
+
+function statRow(rk, name, val, pct, ex){
+  return `<div class="srow">
+    <span class="rk">${rk}</span>
+    <span class="nm" title="${esc(name)}">${esc(name)}</span>
+    <span class="sbar"><i style="width:${Math.max(1, Math.round(pct * 100))}%"></i></span>
+    <span class="vl">${esc(val)}</span>
+    ${ex ? `<span class="ex" title="${esc(ex)}">${esc(ex)}</span>` : ''}
+  </div>`;
+}
+
+// 按「拆分后的歌手 / 专辑 / 格式 / 目录」聚合，返回 [{name, n, size}]
+function statAgg(kind){
+  const m = new Map();
+  let noKey = 0;
+  const bump = (k, f) => {
+    const e = m.get(k) || {n: 0, size: 0};
+    e.n++; e.size += f.size || 0;
+    m.set(k, e);
+  };
+  for (const f of files){
+    const t = f.tag || {};
+    if (kind === 'art'){
+      const toks = artTokens(t.artist);       // 和歌手列表同一套拆分，合作串才不会被算成一个人
+      if (!toks.length){ noKey++; continue; }
+      toks.forEach(a => bump(a, f));
+    } else if (kind === 'alb'){
+      const alb = (t.album || '').trim();
+      if (!alb){ noKey++; continue; }
+      bump(alb, f);
+    } else if (kind === 'ext'){
+      bump((f.ext || '?').toLowerCase(), f);
+    } else {
+      bump(f.dir || '（卡根目录）', f);
+    }
+  }
+  if (noKey) m.set(kind === 'alb' ? '（没有专辑标签）' : '（没有歌手标签）', {n: noKey, size: 0});
+  const list = [...m.entries()].map(([name, e]) => ({name, n: e.n, size: e.size}))
+    .sort((a, b) => b.n - a.n);
+  // 「没有标签」不是一位歌手/一张专辑，统计榜里不参与排名，单独提一句就够了
+  const raw = list.filter(x => !x.name.startsWith('（没有'));
+  return {list: raw, noKey};
+}
+
+function renderStat(){
+  const box = $('#statBody'), sum = $('#stSum');
+  if (!files.length){
+    sum.textContent = '还没有载入索引';
+    box.innerHTML = '<div class="empty">先在页① 选卡根目录并「扫描 / 载入」</div>';
+    return;
+  }
+  const size = files.reduce((s, f) => s + (f.size || 0), 0);
+  const dur = files.reduce((s, f) => s + ((f.tag || {}).dur || 0), 0);
+  sum.textContent = `${files.length} 首 · ${fmtSize(size)}` + (dur ? ` · ${Math.round(dur / 3600)} 小时` : '');
+  let rows = [], note = '';
+
+  if (statMode === 'big'){
+    const list = files.slice().sort((a, b) => (b.size || 0) - (a.size || 0)).slice(0, STAT_TOP);
+    const max = list.length ? (list[0].size || 1) : 1;
+    rows = list.map((f, i) => {
+      const t = f.tag || {};
+      return statRow(i + 1, t.title || f.name, fmtSize(f.size), (f.size || 0) / max,
+        [t.artist, t.dur ? mmss(t.dur) : ''].filter(Boolean).join(' · ') || f.dir);
+    });
+    note = '按单个文件大小排，前 ' + STAT_TOP + ' 个';
+  } else {
+    const {list, noKey} = statAgg(statMode);
+    const max = list.length ? list[0].n : 1;
+    rows = list.slice(0, STAT_TOP).map((x, i) =>
+      statRow(i + 1,
+        statMode === 'ext' ? x.name.toUpperCase() : x.name,
+        x.n + ' 首', x.n / max,
+        statMode === 'ext' ? fmtSize(x.size) : `${Math.round(x.n / files.length * 1000) / 10}%`));
+    const unit = {art: '位歌手', alb: '张专辑', ext: '种格式', dir: '个文件夹'}[statMode];
+    note = `共 ${list.length} ${unit}，这里列前 ${Math.min(STAT_TOP, list.length)} 项；右侧是她/它占全库曲目数的比例`
+      + (noKey ? `。另有 ${noKey} 首没有${statMode === 'alb' ? '专辑' : '歌手'}标签，未计入排名` : '');
+  }
+  box.innerHTML = rows.join('') + `<div class="hint" style="padding:10px 12px">${note}</div>`;
 }
 function addChecked(){
   const arr = [...chosen];
@@ -1258,6 +1442,7 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   t.classList.add('on'); $('#'+t.dataset.p).classList.add('on');
   if (t.dataset.p === 'p3') dupReviewStat();
   if (t.dataset.p === 'p4') trashStat();
+  if (t.dataset.p === 'p5') renderStat();
 });
 /* ---------- 上次状态 ---------- */
 const SKEY = 'm3u_state_v3';

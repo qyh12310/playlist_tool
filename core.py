@@ -8,7 +8,7 @@ import re
 import subprocess
 import time
 
-from config import CACHE_DIR
+from config import CACHE_DIR, TAG_VER
 
 _NUM_RE = re.compile(r'(\d+)')
 
@@ -104,14 +104,25 @@ def load_cache(root):
         return None
 
 
-def save_cache(root, files, bad=0):
+def save_cache(root, files, bad=0, tagver=None):
+    """写缓存。tagver=None 表示「这次没重读标签」，沿用缓存里原来的版本号 ——
+    校验索引、移动文件、清理空目录都不该把旧解析结果标成新版本，否则提示就失效了。
+    只有整卡重建 / 重读标签才显式传 TAG_VER。"""
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
         p = cache_file(root)
+        if tagver is None:
+            tagver = 0
+            try:
+                with open(p, encoding='utf-8') as f:
+                    tagver = json.load(f).get('tagver') or 0
+            except Exception:
+                pass
         tmp = p + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump({'root': os.path.abspath(root), 'vol': volume_id(root),
-                       'ts': int(time.time()), 'bad': bad, 'files': files},
+                       'ts': int(time.time()), 'bad': bad, 'tagver': tagver,
+                       'files': files},
                       f, ensure_ascii=False)
         os.replace(tmp, p)
         return p

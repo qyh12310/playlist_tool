@@ -12,11 +12,12 @@ from urllib.parse import urlparse
 
 from cleanup import (find_empty_dirs, move_dirs, purge_dirs, restore_dirs,
                      trash_stat)
-from config import APP_VERSION, TAG_WORKERS
+from config import APP_VERSION, AUDIO_EXTS, TAG_VER, TAG_WORKERS
 from core import cache_file, list_drives, load_cache, pick_folder
 from dupes import (DUP_OPTS_DEFAULT, _dnorm, _dup_parts, find_duplicates,
                    move_dupes, purge_dupes, restore_dupes, review_stat)
-from indexer import JOBS, _job_new, _repair_worker, _scan_worker, _verify_worker
+from indexer import (JOBS, _job_new, _repair_worker, _retag_worker, _scan_worker,
+                     _verify_worker)
 from m3u import (build_lines, find_m3u, norm_sep, parse_m3u, read_any,
                  rewrite_one, rewrite_one_preview, write_text)
 from webui import HTML
@@ -193,7 +194,9 @@ class Handler(BaseHTTPRequestHandler):
                     'cached': True, 'ts': c.get('ts'), 'vol': c.get('vol', ''),
                     'tagged': sum(1 for f in files if (f.get('tag') or {}).get('title')),
                     'timed': sum(1 for f in files if (f.get('tag') or {}).get('dur')),
-                    'bad': c.get('bad', 0)}
+                    'bad': c.get('bad', 0),
+                    # 缓存是哪一版解析器写的；低于当前值就说明该重读标签了
+                    'tagver': c.get('tagver') or 0, 'tagver_now': TAG_VER}
 
         if path == '/api/scan_start':
             root = d.get('root') or ''
@@ -213,6 +216,16 @@ class Handler(BaseHTTPRequestHandler):
                 return {'error': '目录不存在：%s' % root}
             job = _job_new('repair', os.path.abspath(root), '')
             threading.Thread(target=_repair_worker,
+                             args=(job, int(d.get('workers') or TAG_WORKERS)),
+                             daemon=True).start()
+            return {'job': job['id']}
+
+        if path == '/api/retag':
+            root = d.get('root') or ''
+            if not os.path.isdir(root):
+                return {'error': '目录不存在：%s' % root}
+            job = _job_new('retag', os.path.abspath(root), '')
+            threading.Thread(target=_retag_worker,
                              args=(job, int(d.get('workers') or TAG_WORKERS)),
                              daemon=True).start()
             return {'job': job['id']}
@@ -435,6 +448,32 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == '/api/pick_folder':
             return {'path': pick_folder(d.get('initial') or '')}
+
+        if path == '/api/play':
+            # 用系统默认播放器打开一个音频文件。只允许白名单扩展名，且解析后必须还在
+            # 卡根目录内 —— 否则就等于给自己开了一个「运行任意文件」的后门。
+            root = os.path.abspath(d.get('root') or '')
+            rel = (d.get('rel') or '').replace('\\', '/').strip('/')
+            if not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            p = os.path.abspath(os.path.join(root, rel.replace('/', os.sep)))
+            try:
+                inside = os.path.commonpath([p, root]) == root
+            except ValueError:
+                inside = False
+            if not inside:
+                return {'error': '路径越界'}
+            if os.path.splitext(p)[1].lower() not in AUDIO_EXTS:
+                return {'error': '不是音频文件'}
+            if not os.path.isfile(p):
+                return {'error': '文件不存在'}
+            try:
+                if not hasattr(os, 'startfile'):
+                    return {'error': '这个系统不支持直接唤起播放器'}
+                os.startfile(p)                      # Windows：交给关联程序
+                return {'ok': True}
+            except Exception as e:
+                return {'error': str(e)}
 
         if path == '/api/reveal':
             p = d.get('path') or ''

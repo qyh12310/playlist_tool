@@ -56,7 +56,7 @@ button:disabled{opacity:.4;cursor:not-allowed}
 .plrow.drag{opacity:.35}
 .plrow.over{border-top:2px solid var(--acc)}
 .plrow .idx{color:var(--dim);width:26px;font-size:11px;flex:none;text-align:right}
-.plrow .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.plrow .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .plrow .x{opacity:.5;padding:0 4px;background:none;border:none;color:var(--danger);font-size:14px}
 .plrow .x:hover{opacity:1}
 .empty{padding:24px;color:var(--dim);text-align:center;font-size:12px}

@@ -39,23 +39,69 @@ def _guess_title(rel):
     return n.strip()
 
 
+# 名字里的分隔横线。中文/日文曲库里「歌手 - 歌名」是最常见的文件名写法，不拆掉歌手段
+# 就永远对不上索引里的标签标题（`Roselia - BLACK SHOUT` vs `BLACK SHOUT`）。
+# 松的一档要求至少一侧有空格，这样 Neo-Aspect / Hey-day / R·I·O·T 这类名字不会被拆坏。
+_DASH_LOOSE = re.compile(r'\s+[-–—－]\s*|\s*[-–—－]\s+')
+_DASH_TIGHT = re.compile(r'[-–—－]')
+# 与 dupes._dup_parts 内部的 key() 保持一致：去标点、去空格、大小写归一（_dnorm 已做）
+_KEY_DROP = re.compile(r'[\-–—_\.,!?\'"`~:;；、·/\\|。，．・（）「」『』〈〉《》【】〔〕…‥]+')
+
+
+def _match_key(s):
+    """把一个已剥前缀的名字压成可比较的 key：抹掉版本括号、标点、空格、大小写"""
+    if not s:
+        return ''
+    b = _dup_parts(s, DUP_OPTS_DEFAULT)['base']
+    return re.sub(r'\s+', '', _KEY_DROP.sub('', b))
+
+
+def _name_keys(s, tight=False):
+    """一个名字 → 若干可比 key，按可信度从高到低。
+    整串最可信；其次「第一个横线之后」「最后一个横线之后」（歌手名在前是主流命名法）。
+    tight=True 时再补一档「两侧都没空格的横线」，只给查询端用：索引端的名字本身可能
+    带连字符（Neo-Aspect），拆了会产生大量噪音 key。"""
+    out, seen = [], set()
+
+    def add(x):
+        if not x:
+            return
+        k = _match_key(x)
+        if k and k not in seen:
+            seen.add(k)
+            out.append(k)
+
+    add(s)
+    parts = _DASH_LOOSE.split(s)
+    if len(parts) >= 2:
+        add(_DASH_LOOSE.split(s, 1)[1])
+        add(parts[-1])
+    elif tight:
+        parts = _DASH_TIGHT.split(s)
+        if len(parts) >= 2:
+            add(_DASH_TIGHT.split(s, 1)[1])
+            add(parts[-1])
+    return out
+
+
 def _alt_index(files):
-    """两个索引：按标签标题拆出的「主体」（把 Live / movie ver 合成一曲），按文件名猜的歌名"""
-    by_base, by_name = {}, {}
+    """歌名 key → 文件列表。每个文件同时用标签标题和文件名建 key，
+    文件名再拆出「横线之后」的歌手段，所以带不带 artist 前缀都能互相命中。"""
+    by_key = {}
     for f in files:
-        title = ((f.get('tag') or {}).get('title') or '').strip()
-        if title:
-            k = _dup_parts(title, DUP_OPTS_DEFAULT)['base']
-            if k:
-                by_base.setdefault(k, []).append(f)
-        nm = _guess_title(f['rel'])
-        if nm:
-            by_name.setdefault(_dnorm(nm), []).append(f)
-    return by_base, by_name
+        t = f.get('tag') or {}
+        for v in (t.get('title') or '', _guess_title(f['rel'])):
+            if not v:
+                continue
+            for k in _name_keys(v):
+                lst = by_key.setdefault(k, [])
+                if not lst or lst[-1] is not f:
+                    lst.append(f)
+    return by_key
 
 
 def _alts_for(rel, tag_title, idx, limit=3):
-    by_base, by_name = idx
+    by_key = idx
     out, seen = [], set()
     same_dir = rel.rsplit('/', 1)[0] if '/' in rel else ''
 
@@ -64,30 +110,30 @@ def _alts_for(rel, tag_title, idx, limit=3):
             return
         seen.add(f['rel'])
         t = f.get('tag') or {}
+        title = t.get('title') or ''
+        # 候选本身带 (Live) / (remix) / (パラレルver.) 这类标记 → 排到原版后面去，
+        # 不然「Blessing Chord」第一个推荐会是「Blessing Chord (パラレルver.)」
+        ver = bool(_dup_parts(title, DUP_OPTS_DEFAULT)['sig']) if title else False
         out.append({'rel': f['rel'], 'why': why,
-                    'title': t.get('title') or (f.get('name') or '').rsplit('.', 1)[0],
+                    'title': title or (f.get('name') or '').rsplit('.', 1)[0],
                     'artist': t.get('artist') or '', 'album': t.get('album') or '',
-                    'dur': t.get('dur') or 0, 'size': f.get('size') or 0,
+                    'dur': t.get('dur') or 0, 'size': f.get('size') or 0, 'ver': ver,
                     'sameDir': bool(same_dir) and f['rel'].rsplit('/', 1)[0] == same_dir})
 
-    # 先按文件名精确同名（含只换了扩展名），这是最确定的一档；再按主体找同曲
     nm = _guess_title(rel)
-    if nm:
-        for f in by_name.get(_dnorm(nm), []):
-            push(f, '同名')
-    # 失效项本身还在索引里 → 用它自己的标签标题，版本括号会被 _dup_parts 抹平
-    if tag_title:
-        k = _dup_parts(tag_title, DUP_OPTS_DEFAULT)['base']
-        for f in by_base.get(k, []) if k else []:
-            push(f, '同曲')
-    # 剩下的靠文件名推主体（Live / movie ver 也能对上原曲）
-    if nm:
-        k = _dup_parts(nm, DUP_OPTS_DEFAULT)['base']
-        if k:
-            for f in by_base.get(k, []):
-                push(f, '同曲')
-    # 同目录优先（多半只是挪了文件夹），其余按路径长度
-    out.sort(key=lambda x: (not x['sameDir'], x['why'] != '同名', len(x['rel'])))
+    exact = _match_key(nm) if nm else ''
+    keys = _name_keys(nm, tight=True) if nm else []
+    if tag_title:                      # 失效项还在索引里时，它自己的标签标题最准
+        for k in _name_keys(tag_title, tight=True):
+            if k not in keys:
+                keys.append(k)
+    for k in keys:
+        for f in by_key.get(k, []):
+            # 只拆掉了歌手前缀、歌名一字不差 → 仍算「同名」，比「同曲」更有底
+            same_name = k == exact or _match_key(_guess_title(f['rel'])) == k
+            push(f, '同名' if same_name else '同曲')
+    # 同目录优先（多半只是挪了文件夹）→ 原版优先于版本 → 同名 → 路径短的
+    out.sort(key=lambda x: (not x['sameDir'], x['ver'], x['why'] != '同名', len(x['rel'])))
     return out[:limit]
 
 

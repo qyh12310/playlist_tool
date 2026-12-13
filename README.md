@@ -125,8 +125,11 @@ dupes.py                重复曲目检测 + `_dupes_review` 复核区搬移/明
 cleanup.py              空文件夹清理：找「无音乐」目录，搬进 `_empty_trash`，可恢复/彻底删
 webui.py                内嵌页面（HTML/CSS/JS 一整个字符串）
 server.py               HTTP 路由（/api/*）
-test_review.py          复核区回归脚本（自建 `_revtest` 假卡，跑完自动清理，不碰真卡）
-test_clean.py           空文件夹清理回归脚本（自建 `_cleantest` 假卡，37 条断言）
+test_review.py          复核区回归脚本（自建假卡，24 条断言，跑完自动清理）
+test_clean.py           空文件夹清理回归脚本（自建假卡，37 条断言）
+test_verify.py          校验索引的三态判定（9 条）
+test_m3u_edit.py        m3u 载入 / 另存 / 覆盖（25 条）
+test_tags.py            标签解析（27 条，手工构造二进制样本，不依赖真音频）
 启动.bat                 源码启动器（GBK + CRLF，别用 UTF-8 存）
 cache/                   索引缓存，可整目录删除，删了重建即可
 dist/                    打包产物

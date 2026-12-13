@@ -140,6 +140,17 @@ def _tags_flac(path):
             return buf[st:st + n]
 
         off, out = 4, {}
+
+        def attach(r):
+            """STREAMINFO 里读到的时长/采样率/位深，别被 Vorbis 注释那一路丢掉。
+            空结果保持空：截断/损坏的 FLAC 不该因为「知道自己是 flac」就变成有标签。"""
+            for k in ('dur', 'sr', 'bd', 'ch'):
+                if out.get(k) and not r.get(k):
+                    r[k] = out[k]
+            if r:
+                r.setdefault('codec', 'flac')
+            return r
+
         for _ in range(64):
             hdr = get(off, 4)
             if len(hdr) < 4:
@@ -150,7 +161,17 @@ def _tags_flac(path):
                 b = get(off + 4, ln)
                 if len(b) >= 18:
                     sr = int.from_bytes(b[10:13], 'big') >> 4
+                    # STREAMINFO 的位布局：b[10:13] 高 20 位是采样率，b[12] 的低 4 位是
+                    # 「声道数-1」(bit3..1) 与「位深-1」的最高位(bit0)，b[13] 高 4 位是位深低位
+                    ch = ((b[12] >> 1) & 0x07) + 1
+                    bd = (((b[12] & 0x01) << 4) | (b[13] >> 4)) + 1
                     total = ((b[13] & 0x0f) << 32) | int.from_bytes(b[14:18], 'big')
+                    if sr:
+                        out['sr'] = sr          # STREAMINFO：采样率/位深是精确值
+                    if bd:
+                        out['bd'] = bd
+                    if ch:
+                        out['ch'] = ch
                     if sr and total:
                         out['dur'] = round(total / sr)
                 if last:
@@ -164,18 +185,13 @@ def _tags_flac(path):
                     r['title'] = id3['title']
                 if not r.get('artist') and id3.get('artist'):
                     r['artist'] = id3['artist']
-                if 'dur' in out:
-                    r['dur'] = out['dur']
-                return r
+                return attach(r)
             off += 4 + ln
             if last:
                 break
         if id3:
-            r = _norm({k.upper(): v for k, v in id3.items() if v}, out)
-            if out.get('dur'):
-                r['dur'] = out['dur']
-            return r
-        return out
+            return attach(_norm({k.upper(): v for k, v in id3.items() if v}, out))
+        return attach(out)
 
 
 # 键 = (版本组, layer 原始位)，layer: 1=III 2=II 3=I
@@ -310,6 +326,9 @@ def _tags_mp3(path):
         fr = _mp3_frame(audio, 0)
         if fr:
             off, br, sr, spf, flen, v, mode = fr
+            if sr:
+                out['sr'] = sr              # MPEG 帧头：采样率可靠，位深无意义
+            out['codec'] = 'mp3'
             side = (17 if mode == 3 else 32) if v == 3 else (9 if mode == 3 else 17)
             x = audio[off + 4 + side:off + 4 + side + 32]
             frames = 0
@@ -360,6 +379,13 @@ def _tags_wav(path):
                     bits = int.from_bytes(b[14:16], 'little')
                     if not brate and ch and sr and bits:
                         brate = ch * sr * bits // 8
+                    if sr:
+                        out['sr'] = sr
+                    if bits:
+                        out['bd'] = bits
+                    if ch:
+                        out['ch'] = ch
+                    out['codec'] = 'pcm'
             elif cid == b'data':
                 data = ln
             elif cid in (b'id3 ', b'ID3 '):
@@ -408,7 +434,16 @@ def _tags_dsf(path):
         i = h.find(b'fmt ')
         if i >= 0 and len(h) >= i + 44:
             fs = int.from_bytes(h[i + 28:i + 32], 'little')
+            bits = int.from_bytes(h[i + 32:i + 36], 'little')
+            ch = int.from_bytes(h[i + 24:i + 28], 'little')
             ns = int.from_bytes(h[i + 36:i + 44], 'little')
+            if fs:
+                out['sr'] = fs
+                out['codec'] = 'dsd'
+            if bits:
+                out['bd'] = bits
+            if ch:
+                out['ch'] = ch
             if fs and ns:
                 out['dur'] = round(ns / fs)
         ptr = int.from_bytes(h[20:28], 'little')
@@ -416,8 +451,9 @@ def _tags_dsf(path):
             return out
         f.seek(ptr)
         t = _parse_id3(f.read(256 * 1024))
-        if out.get('dur'):
-            t['dur'] = out['dur']
+        for k in ('sr', 'bd', 'ch', 'codec', 'dur'):
+            if out.get(k):
+                t[k] = out[k]
         return t
 
 
@@ -455,6 +491,12 @@ def _tags_dff(path):
                 pos += 12 + ln + (ln & 1)
             if fs and ch and dsd and not dst:
                 out['dur'] = round(dsd * 8 / ch / fs)
+            if fs:
+                out['sr'] = fs              # DSD 的位深恒为 1bit，记着方便识别
+                out['codec'] = 'dsd'
+                out['bd'] = 1
+            if ch:
+                out['ch'] = ch
     except OSError:
         pass
     n = min(512 * 1024, os.path.getsize(path))
@@ -465,8 +507,9 @@ def _tags_dff(path):
         if len(buf) > 10 and buf[3] in (2, 3, 4) and buf[4] == 0:
             t = _parse_id3(buf)
             if t.get('title'):
-                if out.get('dur'):
-                    t['dur'] = out['dur']
+                for k in ('dur', 'sr', 'bd', 'ch', 'codec'):
+                    if out.get(k):
+                        t[k] = out[k]
                 return t
         i = tail.rfind(b'ID3', 0, i)
     return out
@@ -474,10 +517,17 @@ def _tags_dff(path):
 
 def _tags_ogg(path):
     b = _readb(path, 192 * 1024)
+    qual = {}
+    # 真正的 Ogg 第一个包在 27 字节页头 + 段表之后，所以用 find 而不是从头比较
+    i = b.find(b'\x01vorbis')
+    if i >= 0 and len(b) >= i + 16:
+        qual = {'sr': int.from_bytes(b[i + 12:i + 16], 'little'), 'codec': 'vorbis'}
+    elif b.find(b'OpusHead') >= 0:
+        qual = {'sr': 48000, 'codec': 'opus'}     # Opus 内部恒为 48k 输出
     i = b.find(b'\x03vorbis')
     if i < 0:
-        return {}
-    return _norm(_vorbis(b[i + 7:i + 7 + 120000]))
+        return qual
+    return dict(_norm(_vorbis(b[i + 7:i + 7 + 120000])), **qual)
 
 
 def _tags_ape(path):
@@ -506,6 +556,9 @@ def _tags_ape(path):
                     bpf = 9216
             if sr and tf > 0 and bpf > 0:
                 out['dur'] = round(((tf - 1) * bpf + fin) / sr)
+            if sr:
+                out['sr'] = sr
+                out['codec'] = 'ape'
     except OSError:
         pass
 
@@ -530,8 +583,9 @@ def _tags_ape(path):
         d[k] = b[q:q + vl].decode('utf-8', 'replace')
         q += vl
     t = _norm(d)
-    if out.get('dur'):
-        t['dur'] = out['dur']
+    for k in ('dur', 'sr', 'codec'):
+        if out.get(k):
+            t[k] = out[k]
     return t
 
 
@@ -539,6 +593,40 @@ def _tags_mp4(path):
     out = {}
 
     def grab(moov):
+        if not out.get('codec'):
+            # stsd 里第一条 sample entry 决定这是 ALAC（无损）还是 AAC（有损）——
+            # 光看 .m4a 扩展名分不出来，两种都用这个后缀
+            i = moov.find(b'stsd')
+            if i >= 0:
+                win = moov[i:i + 8192]
+                j = win.find(b'alac')
+                k = win.find(b'mp4a')
+                if j >= 0 and (k < 0 or j < k):
+                    out['codec'] = 'alac'
+                    if len(win) >= j + 32:            # AudioSampleEntry：+28 是 16.16 采样率
+                        sr = int.from_bytes(win[j + 28:j + 32], 'big') >> 16
+                        if 8000 <= sr <= 768000:
+                            out['sr'] = sr
+                    j2 = win.find(b'alac', j + 4)      # 真正的 alac cookie 在 entry 之后
+                    # cookie 里 pb/mb/kb/声道数 各占 1 字节（不是 3/3/2），所以采样率在
+                    # type+28、位深在 type+13。entry 头里那个 16.16 采样率不可靠：
+                    # 实测 [ALAC 96kHz] 的曲子 entry 写 48000、cookie 才是 96000。
+                    if j2 > 0 and len(win) >= j2 + 32:
+                        bd = win[j2 + 13]
+                        sr = int.from_bytes(win[j2 + 28:j2 + 32], 'big')
+                        if bd in (8, 16, 20, 24, 32):
+                            out['bd'] = bd
+                        if 8000 <= sr <= 768000:
+                            out['sr'] = sr
+                        ch = win[j2 + 17]
+                        if ch:
+                            out['ch'] = ch
+                elif k >= 0:
+                    out['codec'] = 'aac'
+                    if len(win) >= k + 32:
+                        sr = int.from_bytes(win[k + 28:k + 32], 'big') >> 16
+                        if 8000 <= sr <= 768000:
+                            out['sr'] = sr
         if not out.get('dur'):
             i = moov.find(b'mvhd')
             if i >= 0:
@@ -596,8 +684,11 @@ def _tags_mp4(path):
                     grab(f.read(size - 8))
                 break
             pos += size
-    return _norm({k.upper(): v for k, v in out.items()}) | (
-        {'dur': out['dur']} if out.get('dur') else {})
+    res = _norm({k.upper(): v for k, v in out.items()})
+    for k in ('dur', 'sr', 'bd', 'ch', 'codec'):
+        if out.get(k):
+            res[k] = out[k]
+    return res
 
 
 def read_tags(path, strict=False):

@@ -9,13 +9,14 @@ PORT = 8765
 HERE = (os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)
         else os.path.dirname(os.path.abspath(__file__)))
 CACHE_DIR = os.path.join(HERE, 'cache')
-APP_VERSION = '1.6.7'
+APP_VERSION = '1.6.8'
 TAG_WORKERS = int(os.environ.get('M3U_WORKERS') or 8)
 # 标签解析器的「输出语义」版本。只要改动会改变 read_tags 的返回值（新增字段、编码判断、
 # 块链解析、补读策略……）就 +1。缓存里记着读到它时的版本，比当前低时界面会提示重读标签：
 # 否则老缓存会一直留着旧解析结果，只能靠用户自己想起「要重建」。v1.6.2 修 WAV 编码那次
 # 就是没这个机制，得在 README 里写一句「记得重建」。
-TAG_VER = 1
+# v2：新增 sr / bd / ch / codec（音质档位用；只标档位，不代表真假无损）
+TAG_VER = 2
 
 AUDIO_EXTS = {
     '.flac', '.mp3', '.wav', '.dsf', '.dff', '.ape', '.m4a', '.aac', '.ogg',

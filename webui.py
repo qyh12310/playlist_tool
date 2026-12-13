@@ -53,6 +53,12 @@ button:disabled{opacity:.4;cursor:not-allowed}
 .row .play{flex:none;color:#5c6579;font-size:11px;cursor:pointer;padding:0 3px;line-height:1}
 .row .play:hover{color:var(--acc)}
 .dim2{color:#6f7891;font-size:11px}
+/* 音质档位徽标：只说明容器/采样率档位，不代表「真假无损」——那个得看频谱 */
+.q{flex:none;font-size:10px;line-height:1.5;padding:0 4px;border-radius:3px;border:1px solid;white-space:nowrap}
+.q-dsd{color:#ffc46b;border-color:#ffc46b55;background:#3a2f14}
+.q-hi{color:#8fb8ff;border-color:#8fb8ff55;background:#1b2740}
+.q-ll{color:#6fcf97;border-color:#6fcf9755;background:#16281f}
+.q-ly{color:#8b93a7;border-color:#8b93a755;background:#20242c}
 .plrow{display:flex;gap:8px;align-items:center;padding:5px 10px;border-bottom:1px solid #1d2129;cursor:grab}
 .plrow:hover{background:#20252f}
 .plrow.drag{opacity:.35}
@@ -242,6 +248,14 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
           <span class="hint">按列表选</span>
           <button class="ghost fbtn" id="fartBtn" onclick="facetOpen('art')" title="从歌手列表里挑，不用打字">歌手 ▾</button>
           <button class="ghost fbtn" id="falbBtn" onclick="facetOpen('alb')" title="从专辑列表里挑，不用打字">专辑 ▾</button>
+          <select id="fqual" onchange="renderFiles();saveState()" style="min-width:108px"
+                  title="按音质档位筛。只标档位（DSD / Hi-Res / 无损 / 有损），不代表真假无损">
+            <option value="">品质：全部</option>
+            <option value="hires">Hi-Res 及以上</option>
+            <option value="ll">仅无损</option>
+            <option value="ly">仅有损</option>
+            <option value="dsd">仅 DSD</option>
+          </select>
           <span id="fchips" style="display:flex;gap:6px;flex-wrap:wrap"></span>
           <span style="flex:1"></span>
           <button class="ghost" id="fclear" onclick="facetReset()" style="display:none">清除筛选</button>
@@ -474,6 +488,7 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
       <button class="ghost on" data-st="art" onclick="setStat('art')">歌手 Top 20</button>
       <button class="ghost" data-st="alb" onclick="setStat('alb')">专辑 Top 20</button>
       <button class="ghost" data-st="ext" onclick="setStat('ext')">格式分布</button>
+      <button class="ghost" data-st="qual" onclick="setStat('qual')">品质分布</button>
       <button class="ghost" data-st="big" onclick="setStat('big')">最大的文件</button>
       <button class="ghost" data-st="dir" onclick="setStat('dir')">目录 Top 20</button>
     </div>
@@ -1086,12 +1101,60 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') popClose(); 
 function filtered(){
   const qs = $('#q').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const onlyBad = $('#onlybad').checked;
+  const fq = ($('#fqual') || {}).value || '';
   let base = (facetArt || facetAlb) ? files.filter(facetMatch) : files;
   if (onlyBad) base = base.filter(f => f.bad);
+  if (fq) base = base.filter(f => qualHit(f, fq));
   if (!qs.length) return base;
   return base.filter(f => { const t = f.tag || {};
     const s = (f.name+' '+f.dir+' '+(t.title||'')+' '+(t.artist||'')+' '+(t.album||'')).toLowerCase();
     return qs.every(q => s.includes(q)); });
+}
+
+/* ---------- 音质档位：只看容器和头部写的采样率/位深 ---------- */
+// 注意：这里判的是「档位」，不是「真假」。128k 转出来的 FLAC 一样是 24/96，
+// 数据层看不出来；要判真假只能画频谱。所以别拿这个结果当「真无损」用。
+const LOSSY_EXTS = ['.mp3', '.aac', '.ogg', '.opus', '.wma'];
+const LOSSLESS_EXTS = ['.flac', '.ape', '.wav', '.aif', '.aiff', '.wv', '.tak', '.alac', '.m4b'];
+// 索引里 ext 存的是不带点的（flac），测试假数据里带点，两种都认
+const extOf = f => { const e = String(f.ext || '').toLowerCase(); return e && e[0] !== '.' ? '.' + e : e; };
+function qualOf(f){
+  const t = f.tag || {}, ext = extOf(f);
+  if (ext === '.dsf' || ext === '.dff' || t.codec === 'dsd') return 'dsd';
+  let ll;
+  if (['.m4a', '.mp4', '.m4b'].includes(ext)) ll = t.codec === 'alac' ? true : (t.codec === 'aac' ? false : null);
+  else if (LOSSY_EXTS.includes(ext)) ll = false;
+  else if (LOSSLESS_EXTS.includes(ext)) ll = true;
+  else ll = null;
+  if (ll === null) return '';                       // 老索引里没有 codec，重读标签后就知道了
+  if (ll && ((t.sr || 0) > 48000 || (t.bd || 0) > 16)) return 'hi';
+  return ll ? 'll' : 'ly';
+}
+const QUAL_LABEL = {dsd: 'DSD', hi: 'Hi-Res', ll: '无损', ly: '有损'};
+function qualHit(f, mode){
+  const q = qualOf(f);
+  if (mode === 'hires') return q === 'hi' || q === 'dsd';
+  if (mode === 'dsd') return q === 'dsd';
+  return q === mode;
+}
+function kbpsOf(f){
+  const d = (f.tag || {}).dur || 0;
+  return d > 0 && f.size ? Math.round(f.size * 8 / d / 1000) : 0;
+}
+function fmtSr(sr){
+  if (sr >= 1000000) return (sr / 1000000).toFixed(1).replace(/\.0$/, '') + 'MHz';
+  return (sr / 1000).toFixed(sr % 1000 ? 1 : 0) + 'kHz';
+}
+function qBadge(f){
+  const q = qualOf(f);
+  if (!q) return '';
+  const t = f.tag || {}, bits = [];
+  if (t.bd) bits.push(t.bd + 'bit');
+  if (t.sr) bits.push(fmtSr(t.sr));
+  const kb = kbpsOf(f);
+  if (kb) bits.push('平均 ' + kb + ' kbps');
+  const tip = (bits.join(' / ') || '按扩展名判定') + '　只标档位，不代表真假无损（判真假要看频谱）';
+  return `<span class="q q-${q}" title="${esc(tip)}">${QUAL_LABEL[q]}</span>`;
 }
 
 function renderFiles(){
@@ -1110,6 +1173,7 @@ function renderFiles(){
       <input type="checkbox" ${chosen.has(f.rel)?'checked':''} onclick="event.stopPropagation();toggle(this.dataset.rel,this.checked)" data-rel="${esc(f.rel)}">
       <span class="nm">${esc(main)}${f.bad?`<span class="badmark">${f.empty?'空文件':'损坏'}</span>`:''}</span>
       <span class="sb">${esc(sub)}</span>
+      ${f.empty ? '' : qBadge(f)}
       ${f.empty ? '' : `<span class="play" data-rel="${esc(f.rel)}" title="用系统默认播放器打开"
         onclick="event.stopPropagation();playIt(this.dataset.rel)">▶</span>`}
       <span class="sz" ${f.bad?'style="color:#ff6b6b"':''}>${right}</span>
@@ -1176,11 +1240,15 @@ function statAgg(kind){
       bump(alb, f);
     } else if (kind === 'ext'){
       bump((f.ext || '?').toLowerCase(), f);
+    } else if (kind === 'qual'){
+      const q = qualOf(f);
+      if (!q){ noKey++; continue; }
+      bump(QUAL_LABEL[q], f);
     } else {
       bump(f.dir || '（卡根目录）', f);
     }
   }
-  if (noKey) m.set(kind === 'alb' ? '（没有专辑标签）' : '（没有歌手标签）', {n: noKey, size: 0});
+  if (noKey) m.set(kind === 'alb' ? '（没有专辑标签）' : (kind === 'qual' ? '（没有可判定档位）' : '（没有歌手标签）'), {n: noKey, size: 0});
   const list = [...m.entries()].map(([name, e]) => ({name, n: e.n, size: e.size}))
     .sort((a, b) => b.n - a.n);
   // 「没有标签」不是一位歌手/一张专辑，统计榜里不参与排名，单独提一句就够了
@@ -1212,14 +1280,18 @@ function renderStat(){
   } else {
     const {list, noKey} = statAgg(statMode);
     const max = list.length ? list[0].n : 1;
+    const szCol = statMode === 'ext' || statMode === 'qual';
     rows = list.slice(0, STAT_TOP).map((x, i) =>
       statRow(i + 1,
         statMode === 'ext' ? x.name.toUpperCase() : x.name,
         x.n + ' 首', x.n / max,
-        statMode === 'ext' ? fmtSize(x.size) : `${Math.round(x.n / files.length * 1000) / 10}%`));
-    const unit = {art: '位歌手', alb: '张专辑', ext: '种格式', dir: '个文件夹'}[statMode];
-    note = `共 ${list.length} ${unit}，这里列前 ${Math.min(STAT_TOP, list.length)} 项；右侧是她/它占全库曲目数的比例`
-      + (noKey ? `。另有 ${noKey} 首没有${statMode === 'alb' ? '专辑' : '歌手'}标签，未计入排名` : '');
+        szCol ? fmtSize(x.size) : `${Math.round(x.n / files.length * 1000) / 10}%`));
+    const unit = {art: '位歌手', alb: '张专辑', ext: '种格式', qual: '个品质档位', dir: '个文件夹'}[statMode];
+    const noKeyWhat = {alb: '专辑', qual: '可判定的品质档位'}[statMode] || '歌手';
+    note = `共 ${list.length} ${unit}，这里列前 ${Math.min(STAT_TOP, list.length)} 项；`
+      + (szCol ? '右侧是这一档占用的空间' : '右侧是她/它占全库曲目数的比例')
+      + (noKey ? `。另有 ${noKey} 首没有${noKeyWhat}，未计入排名` : '')
+      + (statMode === 'qual' ? '。档位只看容器与头部写的采样率/位深，不代表真假无损（判真假要看频谱）' : '');
   }
   box.innerHTML = rows.join('') + `<div class="hint" style="padding:10px 12px">${note}</div>`;
 }
@@ -1289,6 +1361,7 @@ function renderPl(){
       <span class="nm">${esc(name)}${sub?` <span class="dim2">— ${esc(sub)}</span>`:''}</span>
       ${miss ? '<span class="warn">缺</span>' : ''}
       ${alts.length ? `<span class="fixbtn" onclick="event.stopPropagation();toggleAlts(${i})">换版本 ${alts.length}</span>` : ''}
+      ${qBadge(f || {ext: (rel.match(/\.[^./]+$/) || [''])[0].toLowerCase()})}
       ${miss ? '' : `<span class="play" data-rel="${esc(rel)}" title="用系统默认播放器播这首"
         onclick="event.stopPropagation();playOne(this.dataset.rel)">▶</span>`}
       <button class="x" onclick="event.stopPropagation();rmOne(${i})">×</button></div>`;
@@ -1578,7 +1651,7 @@ function saveState(){
     const v = volRel();
     localStorage.setItem(SKEY, JSON.stringify({
       root: $('#drv').value, vol: v.vol, rel: v.rel,
-      pl, chosen: [...chosen], q: $('#q').value,
+      pl, chosen: [...chosen], q: $('#q').value, fqual: $('#fqual').value,
       outmode: $('#outmode').value, outdir: $('#outdir').value, fname: $('#fname').value,
       mode: $('#mode').value, prefix: $('#prefix').value, sep: $('#sep').value,
       enc: $('#enc').value, header: $('#header').value, workers: $('#workers').value }));
@@ -1588,7 +1661,7 @@ function applyState(){
   const s = loadState();
   if (!s) return;
   restoring = true;
-  ['outmode','outdir','fname','mode','prefix','sep','enc','header','q','workers'].forEach(k => {
+  ['outmode','outdir','fname','mode','prefix','sep','enc','header','q','fqual','workers'].forEach(k => {
     const el = $('#' + k);
     if (el && s[k] != null && s[k] !== '') el.value = s[k];
   });

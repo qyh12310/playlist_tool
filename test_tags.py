@@ -52,14 +52,16 @@ def flac_block(typ, body, last=False):
     return bytes([typ | (0x80 if last else 0)]) + len(body).to_bytes(3, 'big') + body
 
 
-def streaminfo(sr=44100, samples=200 * 44100):
+def streaminfo(sr=44100, samples=200 * 44100, bd=16, ch=2):
     """34 字节 STREAMINFO，字段位置与 tags._tags_flac 的读法一一对应：
-    采样率 20 bit 落在 b[10:13] 的高 20 位，总样本数 36 bit 的高 4 位在 b[13] 低 4 位。"""
+    采样率 = b[10:13] 的高 20 位；b[12] 的低 4 位是「声道数-1」(bit3..1) 和「位深-1」的
+    最高位(bit0)；b[13] 的高 4 位是位深低位、低 4 位是总样本数的高 4 位。"""
     b = bytearray(34)
     b[0:2] = (4096).to_bytes(2, 'big')
     b[2:4] = (4096).to_bytes(2, 'big')
     b[10:13] = (sr << 4).to_bytes(3, 'big')
-    b[13] = (b[13] & 0xF0) | ((samples >> 32) & 0x0F)
+    b[12] = (b[12] & 0xF0) | (((ch - 1) & 0x07) << 1) | (((bd - 1) >> 4) & 0x01)
+    b[13] = (((bd - 1) & 0x0F) << 4) | ((samples >> 32) & 0x0F)
     b[14:18] = (samples & 0xFFFFFFFF).to_bytes(4, 'big')
     return bytes(b)
 
@@ -74,8 +76,8 @@ def vorbis_body(kv, vendor=b'regress'):
     return bytes(out)
 
 
-def flac_file(kv=None, padding=0, with_id3=False, sr=44100, samples=200 * 44100):
-    blocks = [flac_block(0, streaminfo(sr, samples))]
+def flac_file(kv=None, padding=0, with_id3=False, sr=44100, samples=200 * 44100, bd=16, ch=2):
+    blocks = [flac_block(0, streaminfo(sr, samples, bd, ch))]
     if padding:
         blocks.append(flac_block(1, b'\x00' * padding))
     blocks.append(flac_block(4, vorbis_body(kv or {}), last=True))
@@ -103,13 +105,13 @@ def list_info(pairs):
     return riff_chunk(b'LIST', body)
 
 
-def wav_file(chunks, ch=2, sr=44100):
+def wav_file(chunks, ch=2, sr=44100, bits=16):
     """标准 16 字节 WAVEFORMAT：wFormatTag(2) nChannels(2) nSamplesPerSec(4)
     nAvgBytesPerSec(4) nBlockAlign(2) wBitsPerSample(2)——少写 formatTag 会让后面全体错位。"""
-    ba = ch * 2
+    ba = ch * (bits // 8)
     fmt = ((1).to_bytes(2, 'little') + ch.to_bytes(2, 'little') + sr.to_bytes(4, 'little')
            + (sr * ba).to_bytes(4, 'little') + ba.to_bytes(2, 'little')
-           + (16).to_bytes(2, 'little'))
+           + bits.to_bytes(2, 'little'))
     body = riff_chunk(b'fmt ', fmt) + b''.join(chunks)
     return b'RIFF' + (len(body) + 4).to_bytes(4, 'little') + b'WAVE' + body
 
@@ -138,7 +140,25 @@ def mvhd(ts=44100, dur=200 * 44100):
     return atom(b'mvhd', body)
 
 
-def m4a_file(kv, pad_before_tags=0, dur_sec=200):
+def stsd(codec='alac', sr=44100, bd=16):
+    """AudioSampleEntry：type 之后 28 字节，最后 4 字节是 16.16 的采样率；
+    ALAC 还要再挂一个 alac magic cookie（位深在 type+13、采样率在 type+34）。"""
+    hdr = b'\x00' * 6 + (1).to_bytes(2, 'big')                       # reserved + dref idx
+    hdr += b'\x00' * 8 + (2).to_bytes(2, 'big') + (16).to_bytes(2, 'big')
+    hdr += b'\x00' * 2 + b'\x00' * 2 + (sr << 16).to_bytes(4, 'big')
+    if codec != 'alac':
+        body = atom(b'mp4a', hdr)
+    else:
+        ck = (0).to_bytes(4, 'big') + (4096).to_bytes(4, 'big')      # version/flags, frameLength
+        ck += bytes([0, bd, 40, 10, 14, 2])                          # 兼容版本/位深/pb/mb/kb/声道
+        ck += (255).to_bytes(2, 'big')                               # maxRun
+        ck += (0).to_bytes(4, 'big') + (0).to_bytes(4, 'big')        # maxFrameBytes, avgBitRate
+        ck += sr.to_bytes(4, 'big')
+        body = atom(b'alac', hdr) + atom(b'alac', ck)
+    return atom(b'stsd', (0).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + body)
+
+
+def m4a_file(kv, pad_before_tags=0, dur_sec=200, codec=None, sr=44100, bd=16):
     ilst = b''
     if pad_before_tags:
         # free atom 把后面的标签推到 512KB 之外，模拟「大封面挡住 ©ART」
@@ -146,15 +166,20 @@ def m4a_file(kv, pad_before_tags=0, dur_sec=200):
     for tag, val in kv.items():
         ilst += atom(tag, data_atom(val.encode('utf-8')))
     meta = atom(b'meta', b'\x00' * 4 + atom(b'ilst', ilst))
-    moov = atom(b'moov', mvhd(dur=dur_sec * 44100) + meta)
+    extra = stsd(codec, sr, bd) if codec else b''
+    moov = atom(b'moov', mvhd(dur=dur_sec * 44100) + meta + extra)
     ftyp = atom(b'ftyp', b'M4A ' + (0).to_bytes(4, 'big') + b'M4A mp42isom')
     return ftyp + moov
 
 
-def ogg_file(kv):
+def ogg_file(kv, sr=44100, ch=2):
+    """第一个页装 vorbis 识别头（采样率在 '\x01vorbis' 之后 +12），
+    第二个页装注释头——真文件就是这么分的。"""
+    ident = b'\x01vorbis' + (0).to_bytes(4, 'little') + bytes([ch]) + sr.to_bytes(4, 'little')
+    ident += b'\x00' * 12                      # 三个码率 + 块大小 + framing
     body = vorbis_body(kv)
     page = b'OggS' + b'\x00' * 22 + b'\x01' + b'\x00' * 8
-    return page + b'\x03vorbis' + body
+    return page + ident + page + b'\x03vorbis' + body
 
 
 def ape_file(kv, samples=200 * 44100, sr=44100):
@@ -299,6 +324,34 @@ check('APE 时长', t.get('dur') == 200, t.get('dur'))
 p = write('x.dsf', dsf_file('DSD曲', samples=200 * 2822400))
 t = tags.read_tags(p)
 check('DSF 的 ID3 与时长', t.get('title') == 'DSD曲' and t.get('dur') == 200, t)
+
+print('音质档位（只标档位，不代表真假无损）')
+p = write('q16.flac', flac_file({'TITLE': 'x'}, sr=44100, samples=200 * 44100))
+t = tags.read_tags(p)
+check('FLAC 16bit/44.1k 位深与采样率', t.get('sr') == 44100 and t.get('bd') == 16, t)
+check('FLAC 声道数与容器类型', t.get('ch') == 2 and t.get('codec') == 'flac', t)
+p = write('q24.flac', flac_file({'TITLE': 'y'}, sr=96000, samples=200 * 96000, bd=24))
+t = tags.read_tags(p)
+check('FLAC 24bit/96k（Hi-Res 档）', t.get('sr') == 96000 and t.get('bd') == 24, t)
+p = write('q24.wav', wav_file([riff_chunk(b'data', b'\x00' * 4000)], sr=96000, bits=24))
+t = tags.read_tags(p)
+check('WAV 的采样率/位深取自 fmt 块', t.get('sr') == 96000 and t.get('bd') == 24, t)
+t = tags.read_tags(os.path.join(BASE, 'x.dsf'))
+check('DSF 记成 DSD 档', t.get('sr') == 2822400 and t.get('bd') == 1 and t.get('codec') == 'dsd', t)
+t = tags.read_tags(os.path.join(BASE, 'x.ape'))
+check('APE 采样率与容器类型', t.get('sr') == 44100 and t.get('codec') == 'ape', t)
+p = write('q.ogg', ogg_file({'TITLE': 'o'}, sr=48000))
+t = tags.read_tags(p)
+check('OGG 识别头里的采样率', t.get('sr') == 48000 and t.get('codec') == 'vorbis', t)
+p = write('alac.m4a', m4a_file({b'\xa9nam': 'a'}, codec='alac', sr=48000, bd=24))
+t = tags.read_tags(p)
+check('m4a 里的 ALAC 是无损档（24/48）',
+      t.get('codec') == 'alac' and t.get('sr') == 48000 and t.get('bd') == 24, t)
+p = write('aac.m4a', m4a_file({b'\xa9nam': 'b'}, codec='mp4a', sr=44100))
+t = tags.read_tags(p)
+check('m4a 里的 AAC 是有损档', t.get('codec') == 'aac' and t.get('sr') == 44100, t)
+check('没有 stsd 的 m4a 不瞎猜容器', not tags.read_tags(
+    write('nostsd.m4a', m4a_file({b'\xa9nam': 'c'}))).get('codec'))
 
 print('容错')
 check('不存在的文件返回 {}', tags.read_tags(os.path.join(BASE, 'nope.flac')) == {})

@@ -23,10 +23,10 @@ h1 span{color:var(--acc)}
 .badmark{color:#ff6b6b;font-size:10px;border:1px solid #ff6b6b55;border-radius:3px;padding:0 3px;margin-left:4px;flex:none}
 .tab{padding:8px 16px;cursor:pointer;color:var(--dim);border-bottom:2px solid transparent;font-size:13px}
 .tab.on{color:var(--fg);border-bottom-color:var(--acc)}
-.wrap{flex:1;display:flex;min-height:0}
-.page{flex:1;display:none;flex-direction:column;min-height:0}
+.wrap{flex:1;display:flex;min-height:0;min-width:0}
+.page{flex:1;display:none;flex-direction:column;min-height:0;min-width:0}
 .page.on{display:flex}
-.split{flex:1;display:flex;min-height:0}
+.split{flex:1;display:flex;min-height:0;min-width:0}
 .col{display:flex;flex-direction:column;min-width:0;min-height:0}
 .col.left{flex:1.15;border-right:1px solid var(--line)}
 .col.right{flex:1;background:var(--panel)}
@@ -75,6 +75,10 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 .toast.on{opacity:1}
 .cfg{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 10px;border-bottom:1px solid var(--line);background:#151821}
 .cfg label{color:var(--dim);font-size:11px}
+/* 按钮单独成组靠右：留在那条长队里会跟输入框抢宽度，窗口一窄「保存 m3u」就被挤到边缘外
+   （v1.6.7 实测 2040px 窗口下整行刚好占 2030px，只剩 10px 余量）。margin-left:auto 让它
+   自己有地方就靠右、不够就整组换行，绝不会被裁掉半个。 */
+.cfg .acts{display:flex;gap:6px;flex:none;margin-left:auto}
 .hint{color:#6f7891;font-size:11px;padding:0 10px 8px}
 .ver{font-size:11px;color:#6f7891;font-weight:400;margin-left:2px}
 .kbd{background:#262b36;padding:0 4px;border-radius:3px;border:1px solid #333a4a;font-size:11px}
@@ -325,11 +329,12 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
       <select id="header"><option value="none">无（裸路径）</option><option value="extm3u">#EXTM3U</option><option value="extinf">#EXTM3U + #EXTINF</option></select>
       <label>并发</label>
       <select id="workers"><option>4</option><option selected>8</option><option>12</option><option>16</option></select>
-      <span style="flex:1"></span>
-      <button onclick="preview()">预览</button>
-      <button class="pri" onclick="save()">保存 m3u</button>
-      <button class="pri" id="ovBtn" style="display:none" onclick="save(true)"
-              title="直接写回刚才载入的那个文件，写前自动备份 .bak">覆盖原文件</button>
+      <span class="acts">
+        <button onclick="preview()">预览</button>
+        <button class="pri" onclick="save()">保存 m3u</button>
+        <button class="pri" id="ovBtn" style="display:none" onclick="save(true)"
+                title="直接写回刚才载入的那个文件，写前自动备份 .bak">覆盖原文件</button>
+      </span>
     </div>
     <pre id="pv">预览区：生成后的前若干行会显示在这里。</pre>
   </div>
@@ -365,9 +370,10 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
         <option value="gb18030">GB18030</option>
       </select>
       <label><input type="checkbox" id="bak" checked style="accent-color:#4c8dff"> 备份为 .bak</label>
-      <span style="flex:1"></span>
-      <button onclick="rewrite(true)">预览改动</button>
-      <button class="pri" onclick="rewrite(false)">执行</button>
+      <span class="acts">
+        <button onclick="rewrite(true)">预览改动</button>
+        <button class="pri" onclick="rewrite(false)">执行</button>
+      </span>
     </div>
     <pre id="rpv">预览区：勾选文件后点「预览改动」，会显示改写前后的前几行。</pre>
   </div>

@@ -720,12 +720,61 @@ function groupOf(name){
 
 const gRank = g => g === '#' ? 91 : g.charCodeAt(0);   // '#' 组排最后（'Z' 是 90）
 
-// 歌手串切成可选的「人」：分号/顿号/feat. 分开，括号里的 (CV:xx) 去掉
+// 歌手串切成可选的「人」。规则来自本卡 880 个歌手串的实际分布：
+//   拆：; ； 、 , ， / ／ & ＆ × 与 feat./ft./featuring
+//   不拆：+ （ak+q 是名字）、with （MAN WITH A MISSION）、・ （リチャード・クレイダーマン）
+// 括号分两种：「（）」是修饰，里面的 CV 要当合作者提取出来；「[]【】」是列表，继续展开。
+// 所以愛城華恋(CV：小山百代) 会同时得到「愛城華恋」和「小山百代」两个可搜的项。
+const FEAT_RE = /(?<![a-z])(?:feat(?:uring)?|ft)\.?(?![a-z])/gi;
+const CV_RE = /^\s*(?:cv|ｃｖ|声優|声优|配音)\s*[:：.．,，\s]\s*(.+?)\s*$/i;
+const SEP_TOP = /[、,，\/／&＆×;；]+/;
+const SEP_LIST = /[、,，・\/／&＆×;；]+/;      // 方括号内「・」才算分隔（角色列表）
+const BR_PAIR = {'(': ')', '（': '）', '[': ']', '【': '】'};
+
+// 把括号内容抽出来，主体返回（括号位置留空格，避免两个名字粘成一个）
+function takeBrackets(s, mods, lists){
+  let main = '', i = 0;
+  while (i < s.length){
+    const c = s[i], close = BR_PAIR[c];
+    if (close){
+      let depth = 1, j = i + 1;
+      while (j < s.length){
+        if (s[j] === c) depth++;
+        else if (s[j] === close && --depth === 0) break;
+        j++;
+      }
+      const inner = s.slice(i + 1, j);
+      if (close === ']' || close === '】') lists.push(inner); else mods.push(inner);
+      main += '/';                       // 留分隔符而不是空格：防止 SawanoHiroyuki :mizuki 粘成一坨
+      i = j + 1;
+    } else { main += c; i++; }
+  }
+  return main;
+}
+
+const splitBy = (str, re) => str.split(re).map(x => x.trim()).filter(Boolean);
+
 function artTokens(s){
-  return String(s || '')
-    .split(/[;；、]|\s+feat\.?\s+|\s+ft\.?\s+/i)
-    .map(x => x.replace(/[（(][^）)]*[）)]/g, '').trim())
-    .filter(Boolean);
+  const res = [], seen = new Set();
+  const add = v => {
+    // 首尾的冒号要清掉（SawanoHiroyuki[nZk]:mizuki 拆出 :mizuki），但名字中间的不能动
+    // —— BE:FIRST / BE:First 是团名，冒号是名字的一部分
+    v = String(v || '').replace(/^[\s\-–—~〜'":：]+|[\s\-–—~〜'":：]+$/g, '');
+    if (v && !seen.has(v)){ seen.add(v); res.push(v); }
+  };
+  const walk = (str, inList) => {
+    str = str.replace(FEAT_RE, '/');
+    const mods = [], lists = [];
+    const main = takeBrackets(str, mods, lists);
+    splitBy(main, inList ? SEP_LIST : SEP_TOP).forEach(add);
+    mods.forEach(m => {
+      const cv = m.match(CV_RE);
+      if (cv) splitBy(cv[1], SEP_LIST).forEach(add);
+    });
+    lists.forEach(l => walk(l, true));
+  };
+  walk(String(s || ''), false);
+  return res;
 }
 
 function buildFacets(){

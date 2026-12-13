@@ -2,6 +2,7 @@
 """HTTP 服务与路由：界面取数据、扫描、保存、查重、恢复都走这里的 /api/*。"""
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -13,12 +14,82 @@ from cleanup import (find_empty_dirs, move_dirs, purge_dirs, restore_dirs,
                      trash_stat)
 from config import APP_VERSION, TAG_WORKERS
 from core import cache_file, list_drives, load_cache, pick_folder
-from dupes import (find_duplicates, move_dupes, purge_dupes, restore_dupes,
-                   review_stat)
+from dupes import (DUP_OPTS_DEFAULT, _dnorm, _dup_parts, find_duplicates,
+                   move_dupes, purge_dupes, restore_dupes, review_stat)
 from indexer import JOBS, _job_new, _repair_worker, _scan_worker, _verify_worker
 from m3u import (build_lines, find_m3u, norm_sep, parse_m3u, read_any,
                  rewrite_one, rewrite_one_preview, write_text)
 from webui import HTML
+
+# ---------------------------------------------------------------- m3u 失效项找替代
+# 场景：老 m3u 里的文件被挪了目录、或者删掉原版只留了别的版本。载入时把「缺」的条目
+# 拿去索引里找同曲候选，界面上可以一条条换成候选路径。
+_NUM_PREFIX = re.compile(r'^\s*\d{1,3}\s*[\.\)\-_、]\s*')
+_BR_PREFIX = re.compile(r'^\s*[\[【(（][^\]】)）]{0,24}[\]】)）]\s*')
+
+
+def _guess_title(rel):
+    """从路径猜歌名：去扩展名，再剥掉前导的「01.」「[Hi-Res]」「(1)」这类前缀"""
+    n = os.path.splitext(rel.rsplit('/', 1)[-1])[0]
+    for _ in range(3):
+        old = n
+        n = _BR_PREFIX.sub('', _NUM_PREFIX.sub('', n))
+        if n == old:
+            break
+    return n.strip()
+
+
+def _alt_index(files):
+    """两个索引：按标签标题拆出的「主体」（把 Live / movie ver 合成一曲），按文件名猜的歌名"""
+    by_base, by_name = {}, {}
+    for f in files:
+        title = ((f.get('tag') or {}).get('title') or '').strip()
+        if title:
+            k = _dup_parts(title, DUP_OPTS_DEFAULT)['base']
+            if k:
+                by_base.setdefault(k, []).append(f)
+        nm = _guess_title(f['rel'])
+        if nm:
+            by_name.setdefault(_dnorm(nm), []).append(f)
+    return by_base, by_name
+
+
+def _alts_for(rel, tag_title, idx, limit=3):
+    by_base, by_name = idx
+    out, seen = [], set()
+    same_dir = rel.rsplit('/', 1)[0] if '/' in rel else ''
+
+    def push(f, why):
+        if f['rel'] == rel or f['rel'] in seen:
+            return
+        seen.add(f['rel'])
+        t = f.get('tag') or {}
+        out.append({'rel': f['rel'], 'why': why,
+                    'title': t.get('title') or (f.get('name') or '').rsplit('.', 1)[0],
+                    'artist': t.get('artist') or '', 'album': t.get('album') or '',
+                    'dur': t.get('dur') or 0, 'size': f.get('size') or 0,
+                    'sameDir': bool(same_dir) and f['rel'].rsplit('/', 1)[0] == same_dir})
+
+    # 先按文件名精确同名（含只换了扩展名），这是最确定的一档；再按主体找同曲
+    nm = _guess_title(rel)
+    if nm:
+        for f in by_name.get(_dnorm(nm), []):
+            push(f, '同名')
+    # 失效项本身还在索引里 → 用它自己的标签标题，版本括号会被 _dup_parts 抹平
+    if tag_title:
+        k = _dup_parts(tag_title, DUP_OPTS_DEFAULT)['base']
+        for f in by_base.get(k, []) if k else []:
+            push(f, '同曲')
+    # 剩下的靠文件名推主体（Live / movie ver 也能对上原曲）
+    if nm:
+        k = _dup_parts(nm, DUP_OPTS_DEFAULT)['base']
+        if k:
+            for f in by_base.get(k, []):
+                push(f, '同曲')
+    # 同目录优先（多半只是挪了文件夹），其余按路径长度
+    out.sort(key=lambda x: (not x['sameDir'], x['why'] != '同名', len(x['rel'])))
+    return out[:limit]
+
 
 class Handler(BaseHTTPRequestHandler):
 
@@ -283,6 +354,15 @@ class Handler(BaseHTTPRequestHandler):
                 e['dur'] = t.get('dur') or 0
             r['missing'] = sum(1 for e in r['entries'] if not e['ok'])
             r['not_indexed'] = sum(1 for e in r['entries'] if not e['indexed'])
+            miss = [e for e in r['entries'] if not e['ok']]
+            if miss:
+                idx = _alt_index(c['files'])
+                for e in miss:
+                    title = ((by_rel.get(e['rel']) or {}).get('tag') or {}).get('title') or ''
+                    e['alts'] = _alts_for(e['rel'], title, idx)
+                r['fixable'] = sum(1 for e in miss if e.get('alts'))
+            else:
+                r['fixable'] = 0
             return r
 
         if path == '/api/rewrite':

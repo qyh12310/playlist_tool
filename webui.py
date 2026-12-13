@@ -155,6 +155,16 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 .poprow .c{flex:none;color:#7f8aa3;font-size:11px;min-width:34px;text-align:right}
 .popnone{padding:20px;text-align:center;color:var(--dim);font-size:12px}
 .plrow .warn{color:#ff9b9b;font-size:11px;flex:none}
+.fixbtn{flex:none;font-size:11px;padding:1px 6px;border-radius:4px;cursor:pointer;
+  background:#1e2a3d;border:1px solid #2f4560;color:#8fb6e8}
+.fixbtn:hover{background:#243348;color:#cfe1ff}
+.plalt{display:flex;gap:8px;align-items:center;padding:4px 10px 4px 44px;font-size:11px;
+  background:#141a24;border-bottom:1px solid #1a1f28;cursor:pointer}
+.plalt:hover{background:#1b2431}
+.plalt .why{flex:none;color:#7f8aa3;border:1px solid #2b3444;border-radius:3px;padding:0 4px}
+.plalt .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#b9c7dd}
+.plalt .sb{flex:none;color:#66708a;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.plalt .du{flex:none;color:#66708a}
 </style></head><body>
 
 <header>
@@ -228,6 +238,8 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
           <span id="loadTag" class="tag" style="display:none"></span>
           <span style="flex:1"></span>
           <button class="ghost" onclick="m3uPick()" title="从卡上选一个已有 m3u 读进来，改完可另存或覆盖原文件">载入 m3u…</button>
+          <button class="ghost" id="fixAll" style="display:none" onclick="fixAllAlts()"
+            title="把所有「缺」的条目换成找到的同曲候选（每首取第一个）">替换失效</button>
           <button class="ghost" onclick="moveSel(-1)">↑</button>
           <button class="ghost" onclick="moveSel(1)">↓</button>
           <button class="ghost" onclick="sortPl()">按名排序</button>
@@ -415,6 +427,9 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 const $ = s => document.querySelector(s);
 let files = [], chosen = new Set(), pl = [], drives = [], m3us = [], mChosen = new Set();
 let plCursor = -1;
+let plAlts = {};        // rel(失效项) -> 同曲候选，载入 m3u 时由后端给
+let plMiss = {};        // rel -> true：载入时确认过文件已不在（索引可能还没更新）
+let plAltOpen = -1;     // 正在展开候选的行号
 
 function toast(msg, ms=3200){ const t=$('#toast'); t.textContent=msg; t.classList.add('on');
   clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('on'), ms); }
@@ -1011,22 +1026,39 @@ function addChecked(){
 function renderPl(){
   $('#pcnt').textContent = `${pl.length} 首`;
   const box = $('#pl');
+  const fixable = pl.filter(r => (plAlts[r] || []).length).length;
+  const fb = $('#fixAll');
+  fb.style.display = fixable ? '' : 'none';
+  fb.textContent = `替换失效 (${fixable})`;
   if (!pl.length){ box.innerHTML = '<div class="empty">左边勾歌 → 「加入列表」<br>列表内可拖动排序</div>'; saveState(); return; }
   const byRel = {}; files.forEach(f => byRel[f.rel] = f);
   box.innerHTML = pl.map((rel,i) => {
     const f = byRel[rel], t = (f && f.tag) || {};
     const name = t.title || rel.split('/').pop();
     const sub = [t.artist].filter(Boolean).join('');
-    const miss = !f;   // 索引里没有 → 多半已删（载入旧 m3u 时会遇到）
-    return `<div class="plrow${miss ? ' miss' : ''}" draggable="true" data-i="${i}"
+    const miss = !f || plMiss[rel] === true;   // 索引里没有，或载入时确认文件已不在
+    const alts = plAlts[rel] || [];
+    const row = `<div class="plrow${miss ? ' miss' : ''}" draggable="true" data-i="${i}"
       title="${esc(rel)}${miss ? '（索引里没有，可能已删除）' : ''}">
       <span class="idx">${i+1}</span>
       <span class="nm">${esc(name)}${sub?` <span class="dim2">— ${esc(sub)}</span>`:''}</span>
       ${miss ? '<span class="warn">缺</span>' : ''}
+      ${alts.length ? `<span class="fixbtn" onclick="event.stopPropagation();toggleAlts(${i})">换版本 ${alts.length}</span>` : ''}
       <button class="x" onclick="rmOne(${i})">×</button></div>`;
+    if (plAltOpen !== i || !alts.length) return row;
+    return row + alts.map((a, j) => `
+      <div class="plalt" data-alt="${i}:${j}" title="${esc(a.rel)}">
+        <span class="why">${esc(a.why)}</span>
+        <span class="nm">${esc(a.title)}</span>
+        <span class="sb">${esc([a.artist, a.album].filter(Boolean).join(' · '))}</span>
+        <span class="du">${a.dur ? mmss(a.dur) : fmtSize(a.size)}</span>
+      </div>`).join('');
   }).join('');
+  box.querySelectorAll('.plalt').forEach(el => {
+    el.onclick = () => { const [i, j] = el.dataset.alt.split(':').map(Number); pickAlt(i, j); };
+  });
   box.querySelectorAll('.plrow').forEach(el => {
-    el.onclick = e => { if (e.target.tagName==='BUTTON') return;
+    el.onclick = e => { if (e.target.tagName==='BUTTON' || e.target.classList.contains('fixbtn')) return;
       plCursor = +el.dataset.i;
       box.querySelectorAll('.plrow').forEach(x=>x.style.background='');
       el.style.background = '#233050'; };
@@ -1037,12 +1069,40 @@ function renderPl(){
     el.ondrop = e => { e.preventDefault(); el.classList.remove('over');
       const from = +e.dataTransfer.getData('text/plain'), to = +el.dataset.i;
       if (from===to) return;
-      const [m] = pl.splice(from,1); pl.splice(to,0,m); renderPl(); };
+      const [m] = pl.splice(from,1); pl.splice(to,0,m); plAltOpen = -1; renderPl(); };
   });
   saveState();
 }
-function rmOne(i){ pl.splice(i,1); renderPl(); }
-function clearPl(){ if (pl.length && confirm('清空播放列表？')) { pl=[]; resetLoaded(); renderPl(); } }
+
+function toggleAlts(i){ plAltOpen = (plAltOpen === i ? -1 : i); renderPl(); }
+
+// 把第 i 行换成候选 j；候选列表只留「还没用过」的，换完这一行就不再标缺
+function pickAlt(i, j){
+  const rel = pl[i], a = (plAlts[rel] || [])[j];
+  if (!a) return;
+  pl[i] = a.rel;
+  delete plAlts[rel];
+  plAltOpen = -1;
+  renderPl();
+  toast(`已换成：${a.title}${a.artist ? ' — ' + a.artist : ''}`);
+}
+
+function fixAllAlts(){
+  const n = pl.filter(r => (plAlts[r] || []).length).length;
+  if (!n) return toast('没有可替换的失效条目');
+  if (!confirm(`把 ${n} 首失效条目换成找到的同曲版本（每首取第一个候选），继续？`)) return;
+  pl = pl.map(rel => {
+    const a = (plAlts[rel] || [])[0];
+    if (!a) return rel;
+    delete plAlts[rel];
+    return a.rel;
+  });
+  plAltOpen = -1;
+  renderPl();
+  toast(`已替换 ${n} 首，保存前可以先听一眼对不对`);
+}
+function rmOne(i){ pl.splice(i,1); plAltOpen = -1; renderPl(); }
+function clearPl(){ if (pl.length && confirm('清空播放列表？')) { pl=[]; plAlts={}; plMiss={}; plAltOpen=-1; resetLoaded(); renderPl(); } }
 function moveSel(d){
   if (plCursor<0 || plCursor>=pl.length) return toast('先点选一首');
   const to = plCursor + d;
@@ -1129,6 +1189,11 @@ async function m3uLoad(path){
   if (j.error) return toast(j.error);
   if (!j.count) return toast('这个文件里没有可识别的路径行');
   pl = j.entries.map(e => e.rel);
+  plAlts = {}; plMiss = {}; plAltOpen = -1;
+  j.entries.forEach(e => {
+    if (!e.ok) plMiss[e.rel] = true;
+    if (!e.ok && e.alts && e.alts.length) plAlts[e.rel] = e.alts;
+  });
   loadedM3U = {path: j.path, name: j.name};
   $('#loadTag').style.display = '';
   $('#loadTag').textContent = `已载入 ${j.name}`;
@@ -1137,7 +1202,8 @@ async function m3uLoad(path){
   renderPl();
   toast(`已载入 ${j.count} 首` +
     (j.missing ? `，其中 ${j.missing} 首文件已不存在（标红「缺」）` : '') +
-    (j.unresolved.length ? `，${j.unresolved.length} 行无法识别已跳过` : ''), 7000);
+    (j.fixable ? `，${j.fixable} 首能找到同曲版本（点「换版本」或右上「替换失效」）` : '') +
+    (j.unresolved.length ? `，${j.unresolved.length} 行无法识别已跳过` : ''), 8000);
 }
 
 function resetLoaded(){

@@ -14,7 +14,7 @@ sys.stdout.reconfigure(encoding='utf-8')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core import cache_file, save_cache  # noqa: E402
-from m3u import parse_m3u  # noqa: E402
+from m3u import missing_rels, parse_m3u  # noqa: E402
 from server import Handler  # noqa: E402
 
 BASE = os.path.abspath('_m3uedit')
@@ -126,6 +126,31 @@ open(outside, 'w', encoding='utf-8').write('x')
 j5 = post('/api/save', {'root': CARD, 'rels': ['AlbumA/01.wav'], 'overwrite': outside})
 check('卡外文件拒绝覆盖', 'error' in j5, j5)
 check('卡外文件没被动', open(outside, encoding='utf-8').read() == 'x')
+
+# ---- v1.6.7：保存前查死路径 ----
+check('missing_rels 只挑出不存在的那条',
+      missing_rels(['AlbumA/01.wav', 'AlbumC/gone.wav'], CARD) == ['AlbumC/gone.wav'],
+      missing_rels(['AlbumA/01.wav', 'AlbumC/gone.wav'], CARD))
+check('missing_rels 空列表返回空', missing_rels([], CARD) == [])
+check('missing_rels 认反斜杠写法', missing_rels(['AlbumA\\01.wav'], CARD) == [],
+      missing_rels(['AlbumA\\01.wav'], CARD))
+j6 = post('/api/check_missing', {'root': CARD,
+                                 'rels': ['AlbumA/01.wav', 'AlbumC/gone.wav']})
+check('check_missing 接口只报缺的那条', j6.get('missing') == ['AlbumC/gone.wav'], j6)
+check('check_missing 带上总数', j6.get('count') == 2, j6)
+j7 = post('/api/save', {'root': CARD, 'rels': ['AlbumA/01.wav', 'AlbumC/gone.wav'],
+                        'out_dir': '', 'name': 'DryList', 'dry_run': True})
+check('dry_run 也返回 missing', j7.get('missing') == ['AlbumC/gone.wav'], j7)
+check('dry_run 不落盘', not os.path.exists(j7['target']), j7.get('target'))
+
+# ---- v1.6.7：批量播放接口的取舍（这里只测「不该唤起播放器」的分支） ----
+j8 = post('/api/play', {'root': CARD, 'rels': ['AlbumC/gone.wav']})
+check('play 单个无效路径 → 报错而不是 ok', 'error' in j8 and not j8.get('ok'), j8)
+j9 = post('/api/play', {'root': CARD, 'rel': 'AlbumC/gone.wav'})
+check('play 仍兼容旧的单个 rel 参数', 'error' in j9, j9)
+j10 = post('/api/play', {'root': CARD,
+                         'rels': ['AlbumC/gone.wav', '../../../outside.m3u']})
+check('play 越界 / 非音频一律跳过', 'error' in j10 and not j10.get('ok'), j10)
 
 srv.shutdown()
 try:

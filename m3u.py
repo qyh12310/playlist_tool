@@ -29,6 +29,19 @@ def find_m3u(root, limit=4000):
     return found
 
 
+def missing_rels(rels, root):
+    """算出 rels 里在卡上找不到文件的那几条（保存前提醒用）。
+    只做 isfile 判断，不读标签、不改任何状态；rel 一律用 / 分隔。"""
+    out = []
+    for rel in rels:
+        rel = str(rel or '').replace('\\', '/').strip('/')
+        if not rel:
+            continue
+        if not os.path.isfile(os.path.join(root, rel.replace('/', os.sep))):
+            out.append(rel)
+    return out
+
+
 def build_lines(rels, root, out_dir, mode, prefix, sep, header, extinf_map=None):
     lines, warns = [], []
     if header == 'extm3u':

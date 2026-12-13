@@ -18,8 +18,8 @@ from dupes import (DUP_OPTS_DEFAULT, _dnorm, _dup_parts, find_duplicates,
                    move_dupes, purge_dupes, restore_dupes, review_stat)
 from indexer import (JOBS, _job_new, _repair_worker, _retag_worker, _scan_worker,
                      _verify_worker)
-from m3u import (build_lines, find_m3u, norm_sep, parse_m3u, read_any,
-                 rewrite_one, rewrite_one_preview, write_text)
+from m3u import (build_lines, find_m3u, missing_rels, norm_sep, parse_m3u,
+                 read_any, rewrite_one, rewrite_one_preview, write_text)
 from webui import HTML
 
 # ---------------------------------------------------------------- m3u 失效项找替代
@@ -374,9 +374,10 @@ class Handler(BaseHTTPRequestHandler):
             lines, warns = build_lines(
                 rels, root, out_dir, d.get('mode', 'device'), d.get('prefix', 'A:'),
                 d.get('sep', '\\'), d.get('header', 'none'))
+            miss = missing_rels(rels, root)
             if d.get('dry_run'):
                 return {'lines': lines[:400], 'warns': warns, 'target': target,
-                        'count': len(rels),
+                        'count': len(rels), 'missing': miss,
                         'exists': os.path.isfile(target)}
             backup = ''
             if os.path.isfile(target):         # 覆盖前留一份 .bak，避免手滑
@@ -391,7 +392,17 @@ class Handler(BaseHTTPRequestHandler):
                               bool(d.get('crlf', True)))
             return {'ok': True, 'path': target, 'count': len(rels),
                     'bytes': size, 'warns': warns, 'preview': lines[:6],
-                    'backup': backup, 'overwrote': bool(overwrite)}
+                    'missing': miss, 'backup': backup, 'overwrote': bool(overwrite)}
+
+        if path == '/api/check_missing':
+            # 保存前先问一句「还有几条指向不存在的文件」。独立成一个只读接口，
+            # 免得为了做检查去跑一遍 dry_run（那会顺手 makedirs 输出目录）。
+            root = os.path.abspath(d.get('root') or '')
+            if not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            rels = [str(x) for x in (d.get('rels') or []) if x]
+            miss = missing_rels(rels, root)
+            return {'count': len(rels), 'missing': miss}
 
         if path == '/api/m3u_load':
             root = os.path.abspath(d.get('root') or '')
@@ -450,30 +461,48 @@ class Handler(BaseHTTPRequestHandler):
             return {'path': pick_folder(d.get('initial') or '')}
 
         if path == '/api/play':
-            # 用系统默认播放器打开一个音频文件。只允许白名单扩展名，且解析后必须还在
-            # 卡根目录内 —— 否则就等于给自己开了一个「运行任意文件」的后门。
+            # 用系统默认播放器打开音频文件（可一次给一串，由播放器自己排队）。只允许
+            # 白名单扩展名，且解析后必须还在卡根目录内 —— 否则就等于给自己开了一个
+            # 「运行任意文件」的后门。
             root = os.path.abspath(d.get('root') or '')
-            rel = (d.get('rel') or '').replace('\\', '/').strip('/')
             if not os.path.isdir(root):
                 return {'error': '卡根目录无效'}
-            p = os.path.abspath(os.path.join(root, rel.replace('/', os.sep)))
-            try:
-                inside = os.path.commonpath([p, root]) == root
-            except ValueError:
-                inside = False
-            if not inside:
-                return {'error': '路径越界'}
-            if os.path.splitext(p)[1].lower() not in AUDIO_EXTS:
-                return {'error': '不是音频文件'}
-            if not os.path.isfile(p):
-                return {'error': '文件不存在'}
-            try:
-                if not hasattr(os, 'startfile'):
-                    return {'error': '这个系统不支持直接唤起播放器'}
-                os.startfile(p)                      # Windows：交给关联程序
-                return {'ok': True}
-            except Exception as e:
-                return {'error': str(e)}
+            rels = d.get('rels')
+            if not isinstance(rels, list):        # 老前端只传单个 rel
+                rels = [d.get('rel') or '']
+            rels = [str(x or '') for x in rels]
+            if not rels:
+                return {'error': '没有可播放的文件'}
+            if not hasattr(os, 'startfile'):
+                return {'error': '这个系统不支持直接唤起播放器'}
+            skipped, todo = [], []
+            for rel in rels:
+                rel = rel.replace('\\', '/').strip('/')
+                p = os.path.abspath(os.path.join(root, rel.replace('/', os.sep)))
+                try:
+                    inside = os.path.commonpath([p, root]) == root
+                except ValueError:
+                    inside = False
+                if (not inside or not os.path.isfile(p)
+                        or os.path.splitext(p)[1].lower() not in AUDIO_EXTS):
+                    skipped.append(rel)
+                    continue
+                todo.append(p)
+            if not todo:
+                return {'error': ('文件不存在或不是音频' if len(rels) == 1
+                                  else '这些路径都不在卡上或不是音频文件')}
+            # 交给播放器这一步可能很慢（每首一次 ShellExecute，播放器忙着时会阻塞），
+            # 一次性给几百首就把请求拖住了：先回话，再在后台慢慢递过去。
+            def _handoff(paths):
+                for p in paths:
+                    try:
+                        os.startfile(p)              # Windows：交给关联程序
+                    except Exception:
+                        pass
+            threading.Thread(target=_handoff, args=(todo,), daemon=True).start()
+            played = len(todo)
+            return {'ok': True, 'played': played, 'skipped': skipped[:50],
+                    'skipped_count': len(skipped)}
 
         if path == '/api/reveal':
             p = d.get('path') or ''

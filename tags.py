@@ -425,6 +425,72 @@ def _tags_wav(path):
         return out
 
 
+def _ext80(b):
+    """AIFF 的采样率是 80 位扩展浮点（IEEE 754 extended），不是整数"""
+    if len(b) < 10:
+        return 0
+    e = int.from_bytes(b[0:2], 'big')
+    m = int.from_bytes(b[2:10], 'big')
+    if not e and not m:
+        return 0
+    if (e & 0x7FFF) == 0x7FFF:          # Inf / NaN
+        return 0
+    v = m * (2.0 ** ((e & 0x7FFF) - 16383 - 63))
+    return int(round(v))
+
+
+def _tags_aiff(path):
+    """AIFF / AIFF-C：COMM 块给声道/位深/采样率，文字在 NAME/AUTH/ANNO 或 ID3 块里。
+
+    之前这里错走 MP3 解析器（找帧头），AIFF 是未压缩 PCM、没有帧头，于是位深采样率
+    全读不到，24bit 的 AIFF 会被当成「无损」而不是 Hi-Res。
+    """
+    out = {}
+    with open(path, 'rb') as f:
+        h = f.read(12)
+        if len(h) < 12 or h[:4] != b'FORM' or h[8:12] not in (b'AIFF', b'AIFC'):
+            return {}
+        out['codec'] = 'aiff'
+        pos, id3 = 12, b''
+        for _ in range(64):
+            f.seek(pos)
+            ck = f.read(8)
+            if len(ck) < 8:
+                break
+            cid, ln = ck[:4], int.from_bytes(ck[4:8], 'big')
+            if cid == b'COMM' and ln >= 18:
+                b = f.read(min(ln, 64))
+                if len(b) >= 18:
+                    ch = int.from_bytes(b[0:2], 'big')
+                    bd = int.from_bytes(b[6:8], 'big')
+                    sr = _ext80(b[8:18])
+                    frames = int.from_bytes(b[2:6], 'big')
+                    if ch:
+                        out['ch'] = ch
+                    if bd:
+                        out['bd'] = bd
+                    if 1000 <= sr <= 2000000:
+                        out['sr'] = sr
+                    if sr and frames:
+                        out['dur'] = round(frames / sr)
+            elif cid in (b'ID3 ', b'id3 '):
+                id3 = f.read(min(ln, 1024 * 1024))
+            elif cid == b'NAME' and not out.get('title'):
+                out['title'] = _dec_octet(f.read(min(ln, 4096)).split(b'\x00')[0])
+            elif cid == b'AUTH' and not out.get('artist'):
+                out['artist'] = _dec_octet(f.read(min(ln, 4096)).split(b'\x00')[0])
+            if ln <= 0:
+                break
+            pos += 8 + ln + (ln & 1)          # 块长是奇数时补一字节对齐
+
+    t = _norm({k.upper(): v for k, v in _parse_id3(id3).items()} if id3 else {})
+    for k, v in out.items():
+        if v and not t.get(k):
+            t[k] = v
+    t.setdefault('codec', 'aiff')
+    return t
+
+
 def _tags_dsf(path):
     with open(path, 'rb') as f:
         h = f.read(92)
@@ -554,6 +620,13 @@ def _tags_ape(path):
                     bpf = 73728
                 else:
                     bpf = 9216
+            if ver >= 3980 and len(h) >= 76:
+                bd = int.from_bytes(h[68:70], 'little')     # 位深 / 声道在 3.98+ 头里
+                ch = int.from_bytes(h[70:72], 'little')
+                if bd in (8, 16, 20, 24, 32):
+                    out['bd'] = bd
+                if 1 <= ch <= 8:
+                    out['ch'] = ch
             if sr and tf > 0 and bpf > 0:
                 out['dur'] = round(((tf - 1) * bpf + fin) / sr)
             if sr:
@@ -583,7 +656,7 @@ def _tags_ape(path):
         d[k] = b[q:q + vl].decode('utf-8', 'replace')
         q += vl
     t = _norm(d)
-    for k in ('dur', 'sr', 'codec'):
+    for k in ('dur', 'sr', 'bd', 'ch', 'codec'):
         if out.get(k):
             t[k] = out[k]
     return t
@@ -703,7 +776,7 @@ def read_tags(path, strict=False):
         if ext in ('.wav',):
             return _tags_wav(path)
         if ext in ('.aif', '.aiff'):
-            return _tags_mp3(path)
+            return _tags_aiff(path)
         if ext in ('.m4a', '.mp4', '.m4b', '.alac'):
             return _tags_mp4(path)
         if ext in ('.ogg', '.opus'):

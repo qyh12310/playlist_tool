@@ -1127,6 +1127,9 @@ function qualOf(f){
   else if (LOSSLESS_EXTS.includes(ext)) ll = true;
   else ll = null;
   if (ll === null) return '';                       // 老索引里没有 codec，重读标签后就知道了
+  // 无损容器但一个规格字段都没有：要么索引还是重读标签之前的（v1.6.8 才把 sr/bd 写进索引），
+  // 要么文件 0 字节/读不到。这种情况不给「无损」这个结论——否则整库看着全是无损。
+  if (ll && !t.sr && !t.bd) return '';
   if (ll && ((t.sr || 0) > 48000 || (t.bd || 0) > 16)) return 'hi';
   return ll ? 'll' : 'ly';
 }
@@ -1291,7 +1294,7 @@ function renderStat(){
     note = `共 ${list.length} ${unit}，这里列前 ${Math.min(STAT_TOP, list.length)} 项；`
       + (szCol ? '右侧是这一档占用的空间' : '右侧是她/它占全库曲目数的比例')
       + (noKey ? `。另有 ${noKey} 首没有${noKeyWhat}，未计入排名` : '')
-      + (statMode === 'qual' ? '。档位只看容器与头部写的采样率/位深，不代表真假无损（判真假要看频谱）' : '');
+      + (statMode === 'qual' ? '。档位只看容器与头部写的采样率/位深，不代表真假无损（判真假要看频谱）；判不出的多半是 0 字节/读不到的文件，或者索引还没重读标签' : '');
   }
   box.innerHTML = rows.join('') + `<div class="hint" style="padding:10px 12px">${note}</div>`;
 }

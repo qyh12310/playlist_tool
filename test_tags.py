@@ -116,6 +116,37 @@ def wav_file(chunks, ch=2, sr=44100, bits=16):
     return b'RIFF' + (len(body) + 4).to_bytes(4, 'little') + b'WAVE' + body
 
 
+def aiff_chunk(cid, body):
+    """AIFF 的块是「大端长度 + 奇数补一字节」，和 RIFF 的小端相反"""
+    out = cid + len(body).to_bytes(4, 'big') + body
+    if len(body) & 1:
+        out += b'\x00'
+    return out
+
+
+def ext80(v):
+    """把整数采样率写成 80 位扩展浮点（AIFF 的 COMM 用这个，不是整数）"""
+    if not v:
+        return b'\x00' * 10
+    e = 0
+    m = v
+    while m < (1 << 63):
+        m <<= 1
+        e -= 1
+    exp = 16383 + 63 + e
+    return exp.to_bytes(2, 'big') + m.to_bytes(8, 'big')
+
+
+def aiff_file(ch=2, sr=44100, bits=16, frames=200 * 44100, name=None):
+    comm = (ch.to_bytes(2, 'big') + frames.to_bytes(4, 'big')
+            + bits.to_bytes(2, 'big') + ext80(sr))
+    body = aiff_chunk(b'COMM', comm)
+    if name:
+        body += aiff_chunk(b'NAME', name.encode('utf-8'))
+    body += aiff_chunk(b'SSND', b'\x00' * 8 + b'\x00' * 64)
+    return b'FORM' + (len(body) + 4).to_bytes(4, 'big') + b'AIFF' + body
+
+
 def id3v23(frames):
     body = b''
     for fid, data in frames:
@@ -182,9 +213,10 @@ def ogg_file(kv, sr=44100, ch=2):
     return page + ident + page + b'\x03vorbis' + body
 
 
-def ape_file(kv, samples=200 * 44100, sr=44100):
+def ape_file(kv, samples=200 * 44100, sr=44100, bits=16, ch=2):
     """APE 头 + 尾部 APETAGEX。头部按 v3.98+ 布局（帧参数在 [56:76]）。
-    [60:64] 是「最后一帧的样本数」，[64:68] 是总帧数 —— 两者别写成同一个值。"""
+    [60:64] 是「最后一帧的样本数」，[64:68] 是总帧数 —— 两者别写成同一个值。
+    [68:70] 位深、[70:72] 声道数。"""
     head = bytearray(76)
     head[0:4] = b'MAC '
     head[4:6] = (3990).to_bytes(2, 'little')
@@ -198,6 +230,8 @@ def ape_file(kv, samples=200 * 44100, sr=44100):
     head[56:60] = bpf.to_bytes(4, 'little')
     head[60:64] = fin.to_bytes(4, 'little')
     head[64:68] = tf.to_bytes(4, 'little')
+    head[68:70] = bits.to_bytes(2, 'little')
+    head[70:72] = ch.to_bytes(2, 'little')
     head[72:76] = sr.to_bytes(4, 'little')
     items = b''
     for k, v in kv.items():
@@ -336,10 +370,24 @@ check('FLAC 24bit/96k（Hi-Res 档）', t.get('sr') == 96000 and t.get('bd') == 
 p = write('q24.wav', wav_file([riff_chunk(b'data', b'\x00' * 4000)], sr=96000, bits=24))
 t = tags.read_tags(p)
 check('WAV 的采样率/位深取自 fmt 块', t.get('sr') == 96000 and t.get('bd') == 24, t)
+p = write('cd.aiff', aiff_file(ch=2, sr=44100, bits=16, name='af'))
+t = tags.read_tags(p)
+check('AIFF 16bit/44.1k（80 位扩展浮点采样率）',
+      t.get('sr') == 44100 and t.get('bd') == 16 and t.get('ch') == 2, t)
+check('AIFF 的时长与容器类型', t.get('dur') == 200 and t.get('codec') == 'aiff', t)
+check('AIFF 的 NAME 块当标题', t.get('title') == 'af', t.get('title'))
+p = write('hi.aiff', aiff_file(ch=2, sr=96000, bits=24, frames=200 * 96000))
+t = tags.read_tags(p)
+check('AIFF 24bit/96k 判得出 Hi-Res 档（原来走 MP3 解析器一律读不到）',
+      t.get('sr') == 96000 and t.get('bd') == 24, t)
 t = tags.read_tags(os.path.join(BASE, 'x.dsf'))
 check('DSF 记成 DSD 档', t.get('sr') == 2822400 and t.get('bd') == 1 and t.get('codec') == 'dsd', t)
 t = tags.read_tags(os.path.join(BASE, 'x.ape'))
 check('APE 采样率与容器类型', t.get('sr') == 44100 and t.get('codec') == 'ape', t)
+check('APE 的位深/声道取自 3.98+ 头 [68:72]', t.get('bd') == 16 and t.get('ch') == 2, t)
+p = write('hi.ape', ape_file({}, samples=200 * 96000, sr=96000, bits=24))
+t = tags.read_tags(p)
+check('APE 24bit/96k 判得出 Hi-Res 档', t.get('sr') == 96000 and t.get('bd') == 24, t)
 p = write('q.ogg', ogg_file({'TITLE': 'o'}, sr=48000))
 t = tags.read_tags(p)
 check('OGG 识别头里的采样率', t.get('sr') == 48000 and t.get('codec') == 'vorbis', t)

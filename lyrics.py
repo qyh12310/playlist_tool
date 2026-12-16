@@ -2,7 +2,7 @@
 """歌词：在卡上定位 .lrc + 在线搜索（酷狗 / 网易云）+ 保存 / 移动 / 改名。
 
 卡上歌词的三种位置（界面按这个优先级认）：
-  same —— 和音频同目录，文件名 = 歌名.lrc，也认 <音频完整文件名>.lrc（如 xxx.flac.lrc）
+  same —— 和音频同目录，文件名 = 歌名.lrc
   lrc  —— 同目录下名为 LRC 的文件夹（文件夹名不区分大小写，扩展名也不区分）
   root —— 卡根下的歌词汇总目录，山灵 M1s 是 .downpic（界面上「根歌词目录」可改）
 
@@ -84,9 +84,9 @@ def match_audio(files, lyric_rels, lyric_dir=''):
     """给每首歌找它对应的歌词文件。
 
     规则（按优先级）：
-      same: 同目录里的 <歌名>.lrc / <音频完整文件名>.lrc
-      lrc : 同目录下 LRC 子文件夹里的 同样两种名字
-      root: 根歌词目录（扁平）里的 同样两种名字
+      same: 同目录里的 <歌名>.lrc
+      lrc : 同目录下 LRC 子文件夹里的 <歌名>.lrc
+      root: 根歌词目录（扁平）里的 <歌名>.lrc
     比较全部不区分大小写（卡是 FAT，Windows 上文件名大小写不可靠）。
     返回 (matched, orphans)：matched = {audio_rel: {'k': kind, 'p': lyric_rel}}。
     """
@@ -107,17 +107,14 @@ def match_audio(files, lyric_rels, lyric_dir=''):
         rel = f.get('rel') or ''
         d, _, fn = rel.rpartition('/')
         stem = fn.rsplit('.', 1)[0] if '.' in fn else fn
-        keys = [(stem + LYRIC_EXT).lower(), (fn + LYRIC_EXT).lower()]
+        key = (stem + LYRIC_EXT).lower()
         dl = d.lower()
         hit = None
         for kind, table in (('same', by_dir.get(dl, {})),
                             ('lrc', by_dir.get((dl + '/lrc') if dl else 'lrc', {})),
                             ('root', root_map)):
-            for k in keys:
-                if k in table:
-                    hit = (kind, table[k])
-                    break
-            if hit:
+            if key in table:
+                hit = (kind, table[key])
                 break
         if hit:
             matched[rel] = {'k': hit[0], 'p': hit[1]}
@@ -203,7 +200,14 @@ def search_kugou(kw, limit=8):
         h = it.get('hash') or ''
         if not h:
             continue
-        out.append({'src': 'kugou', 'id': str(h),
+        # 热门歌曲的 128k hash 走 krc.php 经常返回空，同曲的 320/sq hash 却能取到；
+        # 都带上，fetch 时依次试。
+        hs = []
+        for k in ('hash', '320hash', 'sqhash'):
+            v = str(it.get(k) or '').strip()
+            if v and v not in hs:
+                hs.append(v)
+        out.append({'src': 'kugou', 'id': str(h), 'hashes': hs,
                     'title': it.get('songname') or '',
                     'artist': it.get('singername') or '',
                     'album': it.get('album_name') or '',
@@ -256,17 +260,19 @@ def search(keyword, limit=8):
     return {'ok': True, 'items': items, 'errors': errs}
 
 
-def fetch(src, ident, dur=0):
-    """取一首歌的歌词正文。酷狗返回的就是 LRC 文本（带 BOM/CRLF 原样保留）。"""
+def fetch(src, ident, dur=0, alts=None):
+    """取一首歌的歌词正文。酷狗返回的就是 LRC 文本（带 BOM/CRLF 原样保留）。
+    alts 是酷狗同一首歌的其他 hash（320hash / sqhash），主 hash 没返回时依次兜底。"""
     ident = str(ident or '').strip()
     if not ident:
         return {'error': '缺少歌曲标识'}
     if src == 'kugou':
-        text = _txt(_http(kugou_lyric_url(ident, dur)))
-        body = text.lstrip('\ufeff \t\r\n')
-        if not body.startswith('['):
-            return {'error': '酷狗没返回歌词：%s' % body[:60]}
-        return {'ok': True, 'src': 'kugou', 'text': text}
+        for h in [ident] + [str(x).strip() for x in (alts or []) if str(x).strip()]:
+            text = _txt(_http(kugou_lyric_url(h, dur)))
+            body = text.lstrip('\ufeff \t\r\n')
+            if body.startswith('['):
+                return {'ok': True, 'src': 'kugou', 'text': text}
+        return {'error': '酷狗没返回歌词：%s' % body[:60]}
     if src == '163':
         j = json.loads(_txt(_http('http://music.163.com/api/song/media?id=%s'
                                   % urllib.parse.quote(ident))))

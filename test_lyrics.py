@@ -54,7 +54,7 @@ for r in AUDIO:
     put(r, b'fLaC' + b'\x00' * 30)
 put('AlbumA/01 - foo.lrc', b'[00:01.00]foo')
 put('AlbumA/Lrc/02 - bar.lrc', b'[00:01.00]bar')            # 文件夹大小写混写
-put('AlbumA/03 - baz.flac.lrc', b'[00:01.00]baz')           # 音频完整文件名 + .lrc
+put('AlbumA/03 - baz.flac.lrc', b'[00:01.00]baz')           # 带音频扩展名：不再认，应成 orphan
 put('AlbumC/x.LRC', b'[00:01.00]x')                          # 扩展名大写
 put('AlbumD/y.lrc', b'[00:01.00]y')
 put('.downpic/01.lrc', b'[00:01.00]one')                     # 根歌词目录
@@ -74,15 +74,15 @@ m = s['matched']
 check('同目录同名 → same', m['AlbumA/01 - foo.flac'] == {'k': 'same', 'p': 'AlbumA/01 - foo.lrc'}, m.get('AlbumA/01 - foo.flac'))
 check('同目录 Lrc 子文件夹（大小写不敏感）→ lrc', m['AlbumA/02 - bar.flac']['k'] == 'lrc'
       and m['AlbumA/02 - bar.flac']['p'] == 'AlbumA/Lrc/02 - bar.lrc', m.get('AlbumA/02 - bar.flac'))
-check('<音频完整文件名>.lrc 也认', m['AlbumA/03 - baz.flac']['p'] == 'AlbumA/03 - baz.flac.lrc', m.get('AlbumA/03 - baz.flac'))
+check('带音频扩展名的 .flac.lrc 不再匹配', 'AlbumA/03 - baz.flac' not in m, m.get('AlbumA/03 - baz.flac'))
 check('根歌词目录（.downpic）→ root', m['AlbumB/01.wav'] == {'k': 'root', 'p': '.downpic/01.lrc'}, m.get('AlbumB/01.wav'))
 check('没歌词的歌不在 matched 里', 'AlbumB/02.wav' not in m)
 check('.LRC 大写扩展名也认', m['AlbumC/x.flac'] == {'k': 'same', 'p': 'AlbumC/x.LRC'}, m.get('AlbumC/x.flac'))
 check('同目录优先于根目录（同名曲子两份歌词时）', m['AlbumD/y.flac'] == {'k': 'same', 'p': 'AlbumD/y.lrc'}, m.get('AlbumD/y.flac'))
 orp = {o['p'] for o in s['orphans']}
-check('闲置歌词进 orphans（orphan.lrc 与被同目录压住的 .downpic/01 - foo.lrc）',
-      orp == {'.downpic/orphan.lrc', '.downpic/01 - foo.lrc'}, orp)
-check('三种来源计数', s['kinds'] == {'same': 4, 'lrc': 1, 'root': 1}, s['kinds'])
+check('闲置歌词进 orphans（orphan.lrc、带拓展名的 baz.flac.lrc 与被同目录压住的 .downpic/01 - foo.lrc）',
+      orp == {'.downpic/orphan.lrc', 'AlbumA/03 - baz.flac.lrc', '.downpic/01 - foo.lrc'}, orp)
+check('三种来源计数', s['kinds'] == {'same': 3, 'lrc': 1, 'root': 1}, s['kinds'])
 check('歌词文件总数 8', s['lyric_count'] == 8, s['lyric_count'])
 
 s2 = L.scan(CARD, files, lyric_dir='Lyrics')
@@ -172,6 +172,20 @@ f = L.fetch('163', '222')
 check('网易没歌词时返回 error', 'error' in f, f)
 
 
+def fake_alt(url, data=None, headers=None, timeout=15):
+    if 'hash=PRIMARY' in url:
+        return b''
+    if 'hash=ALT1' in url:
+        return b'\xef\xbb\xbf[00:01.00]alt\r\n'
+    raise AssertionError('unexpected url ' + url)
+
+
+L._http = fake_alt
+f = L.fetch('kugou', 'PRIMARY', 100, ['ALT1'])
+check('酷狗主 hash 取不到时回退 320/sq hash', f.get('ok') and 'alt' in f.get('text', ''), f)
+L._http = fake_http
+
+
 def fake_bad(url, data=None, headers=None, timeout=15):
     if 'krc.php' in url:
         return b'{"errcode":1}'
@@ -190,18 +204,18 @@ save_cache(CARD, files)
 srv = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 j = post('/api/lyrics_scan', {'root': CARD})
-check('/api/lyrics_scan 返回匹配', j.get('ok') and len(j['matched']) == 6, (j.get('error'), len(j.get('matched') or {})))
+check('/api/lyrics_scan 返回匹配', j.get('ok') and len(j['matched']) == 5, (j.get('error'), len(j.get('matched') or {})))
 check('/api/lyrics_scan 带 orphans', len(j.get('orphans') or []) >= 1, j.get('orphans'))
-j = post('/api/lyric_save', {'root': CARD, 'path': 'AlbumB/02.wav.lrc', 'text': '[00:01.00]b2'})
+j = post('/api/lyric_save', {'root': CARD, 'path': 'AlbumB/02.lrc', 'text': '[00:01.00]b2'})
 check('/api/lyric_save 写入', j.get('ok'), j)
 j = post('/api/lyrics_scan', {'root': CARD})
 check('保存后再扫，AlbumB/02.wav 变成同目录命中',
-      j['matched'].get('AlbumB/02.wav') == {'k': 'same', 'p': 'AlbumB/02.wav.lrc'}, j['matched'].get('AlbumB/02.wav'))
-j = post('/api/lyric_move', {'root': CARD, 'from': 'AlbumB/02.wav.lrc', 'to': '.downpic/02.wav.lrc'})
-check('/api/lyric_move 移动', j.get('ok') and j.get('to') == '.downpic/02.wav.lrc', j)
+      j['matched'].get('AlbumB/02.wav') == {'k': 'same', 'p': 'AlbumB/02.lrc'}, j['matched'].get('AlbumB/02.wav'))
+j = post('/api/lyric_move', {'root': CARD, 'from': 'AlbumB/02.lrc', 'to': '.downpic/02.lrc'})
+check('/api/lyric_move 移动', j.get('ok') and j.get('to') == '.downpic/02.lrc', j)
 j = post('/api/lyrics_scan', {'root': CARD})
 check('移走后变成根目录命中', j['matched'].get('AlbumB/02.wav', {}).get('k') == 'root', j['matched'].get('AlbumB/02.wav'))
-j = post('/api/lyric_read', {'root': CARD, 'path': '.downpic/02.wav.lrc'})
+j = post('/api/lyric_read', {'root': CARD, 'path': '.downpic/02.lrc'})
 check('/api/lyric_read 读取', j.get('ok') and j['text'] == '[00:01.00]b2', j)
 j = post('/api/lyric_save', {'root': CARD, 'path': '../evil.lrc', 'text': 'x'})
 check('接口层越界写拒绝', 'error' in j, j)

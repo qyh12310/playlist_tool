@@ -520,9 +520,9 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
       <input id="lyDir" type="text" placeholder=".downpic" style="width:104px"
              title="卡根下的歌词汇总目录（山灵 M1s 的在线歌词存在 .downpic）">
       <select id="lyWhere" title="在线搜到歌词后默认保存到哪里">
-        <option value="root">存到根歌词目录</option>
-        <option value="same">存到同目录同名</option>
+        <option value="same">存到同目录同名（推荐）</option>
         <option value="lrc">存到同目录 LRC 子目录</option>
+        <option value="root">存到根歌词目录</option>
       </select>
       <button class="pri" onclick="lyScan()">检测歌词</button>
     </div>
@@ -1706,7 +1706,7 @@ function saveState(){
       outmode: $('#outmode').value, outdir: $('#outdir').value, fname: $('#fname').value,
       mode: $('#mode').value, prefix: $('#prefix').value, sep: $('#sep').value,
       enc: $('#enc').value, header: $('#header').value, workers: $('#workers').value,
-      lyDir: $('#lyDir').value, lyWhere: $('#lyWhere').value }));
+      lyDir: $('#lyDir').value, lyWhere: $('#lyWhere').value, lyRule: 2 }));
   }catch(e){}
 }
 function applyState(){
@@ -1715,7 +1715,9 @@ function applyState(){
   restoring = true;
   ['outmode','outdir','fname','mode','prefix','sep','enc','header','q','fqual','workers','lyDir','lyWhere'].forEach(k => {
     const el = $('#' + k);
-    if (el && s[k] != null && s[k] !== '') el.value = s[k];
+    let v = s[k];
+    if (k === 'lyWhere' && v === 'root' && s.lyRule !== 2) v = 'same';  // 旧版默认项是 root，迁到新默认「同目录同名」
+    if (el && v != null && v !== '') el.value = v;
   });
   toggleOutdir();
   // 卷序列号优先：盘符换了也要把卡找回来
@@ -2316,16 +2318,16 @@ function lySearch(rel){
         <span style="flex:1"></span>
         <span class="dim2">存到</span>
         <select id="lyModalWhere" onchange="lyUpdTarget()">
-          <option value="root">根歌词目录</option>
           <option value="same">同目录同名</option>
           <option value="lrc">同目录 LRC 子目录</option>
+          <option value="root">根歌词目录</option>
         </select>
         <span id="lyTarget" class="dim2" style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
         <button class="pri" onclick="lySaveCur()">保存到卡上</button>
       </div>
       <pre id="lyPrev" style="height:190px"></pre>
     </div>`);
-  $('#lyModalWhere').value = $('#lyWhere').value || 'root';
+  $('#lyModalWhere').value = $('#lyWhere').value || 'same';
   lyDoSearch();
 }
 async function lyDoSearch(){
@@ -2377,7 +2379,7 @@ async function lyPick(i){
   document.querySelectorAll('#lyCands .mrow').forEach(el => {
     el.style.background = (+el.dataset.i === i) ? '#233050' : '';
   });
-  const j = await api('/api/lyric_fetch', {src: it.src, id: it.id, dur: it.dur});
+  const j = await api('/api/lyric_fetch', {src: it.src, id: it.id, dur: it.dur, alts: it.hashes || []});
   if (j.error) return toast(j.error, 5000);
   if (!lyCur) return;
   lyCur.text = j.text || ''; lyCur.info = it;
@@ -2389,12 +2391,12 @@ async function lyPick(i){
 }
 function lyUpdTarget(){
   if (!lyCur) return;
-  const w = ($('#lyModalWhere') || {}).value || 'root';
+  const w = ($('#lyModalWhere') || {}).value || 'same';
   if ($('#lyTarget')) $('#lyTarget').textContent = lyTargetPath(lyCur.rel, w, lyDirVal());
 }
 async function lySaveCur(){
   if (!lyCur || !lyCur.text) return toast('先选一条候选');
-  const where = ($('#lyModalWhere') || {}).value || 'root';
+  const where = ($('#lyModalWhere') || {}).value || 'same';
   const path = lyTargetPath(lyCur.rel, where, lyDirVal());
   const root = $('#drv').value;
   let j = await api('/api/lyric_save', {root, path, text: lyCur.text});

@@ -519,7 +519,8 @@ class Handler(BaseHTTPRequestHandler):
             return lyriclib.search(d.get('keyword') or '', int(d.get('limit') or 8))
 
         if path == '/api/lyric_fetch':
-            return lyriclib.fetch(d.get('src') or '', d.get('id') or '', d.get('dur') or 0)
+            return lyriclib.fetch(d.get('src') or '', d.get('id') or '', d.get('dur') or 0,
+                                  d.get('alts') or [])
 
         if path == '/api/lyric_save':
             root = d.get('root') or ''

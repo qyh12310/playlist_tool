@@ -198,6 +198,20 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 .plalt .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#b9c7dd}
 .plalt .sb{flex:none;color:#66708a;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .plalt .du{flex:none;color:#66708a}
+/* 页6 歌词管理 */
+.lyrow{display:flex;gap:8px;align-items:center;padding:5px 10px;border-bottom:1px solid #1d2129;font-size:12px}
+.lyrow:hover{background:#1b2029}
+.lyrow .lnm{flex:0 1 30%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e6ecf7}
+.lyrow .lar{flex:0 1 16%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#8e9ab3;font-size:11px}
+.lyrow .lb{flex:none;font-size:10px;padding:1px 6px;border-radius:9px;border:1px solid #8b93a755;color:#8b93a7;background:#20242c}
+.lyrow .lb.same{color:#6fcf97;border-color:#6fcf9755;background:#16281f}
+.lyrow .lb.lrc{color:#8fb8ff;border-color:#8fb8ff55;background:#1b2740}
+.lyrow .lb.root{color:#ffc46b;border-color:#ffc46b55;background:#3a2f14}
+.lyrow .lf{flex:none;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#66708a;font-size:11px}
+.lyrow .lact{flex:none;display:flex;gap:4px;margin-left:auto}
+.lyrow .lact button{padding:2px 7px;font-size:11px}
+.lyrow .lp{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#8e9ab3;font-size:11px}
+.kindtag{flex:none;font-size:10px;padding:0 5px;border-radius:3px;border:1px solid #8b93a755;color:#9fb0cc}
 </style></head><body>
 
 <header>
@@ -230,6 +244,7 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
   <div class="tab" data-p="p3">③ 查重复</div>
   <div class="tab" data-p="p4">④ 清理空文件夹</div>
   <div class="tab" data-p="p5">⑤ 统计</div>
+  <div class="tab" data-p="p6">⑥ 歌词</div>
 </div>
 
 <div class="wrap">
@@ -494,6 +509,35 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
     </div>
     <div class="list" id="statBody"><div class="empty">先在页① 选卡根目录并「扫描 / 载入」</div></div>
   </div>
+
+  <!-- ================= 页6 歌词 ================= -->
+  <div class="page" id="p6">
+    <div class="bar">
+      <b>歌词管理</b>
+      <span id="lyStat" class="tag">未检测</span>
+      <span style="flex:1"></span>
+      <span class="dim2">根歌词目录</span>
+      <input id="lyDir" type="text" placeholder=".downpic" style="width:104px"
+             title="卡根下的歌词汇总目录（山灵 M1s 的在线歌词存在 .downpic）">
+      <select id="lyWhere" title="在线搜到歌词后默认保存到哪里">
+        <option value="root">存到根歌词目录</option>
+        <option value="same">存到同目录同名</option>
+        <option value="lrc">存到同目录 LRC 子目录</option>
+      </select>
+      <button class="pri" onclick="lyScan()">检测歌词</button>
+    </div>
+    <div class="bar">
+      <input id="lyQ" type="text" placeholder="搜索：歌名 / 歌手 / 文件夹（空格分词）" oninput="lyRender()" style="flex:1;min-width:140px">
+      <select id="lyFilter" onchange="lyRender()">
+        <option value="miss">缺歌词</option>
+        <option value="have">已有歌词</option>
+        <option value="all">全部歌曲</option>
+        <option value="orphan">歌词没对上歌曲</option>
+      </select>
+      <span id="lyHint" class="dim2"></span>
+    </div>
+    <div class="list" id="lyList"><div class="empty">先在页① 扫描 / 载入索引，再点「检测歌词」<br>会核对每首歌的：同目录同名 .lrc ｜ 同目录 LRC 子目录 ｜ 卡根歌词目录（默认 .downpic）</div></div>
+  </div>
 </div>
 
 <div class="mask" id="mask"><div class="mbox">
@@ -512,6 +556,8 @@ let plAlts = {};        // rel(失效项) -> 同曲候选，载入 m3u 时由后
 let plMiss = {};        // rel -> true：载入时确认过文件已不在（索引可能还没更新）
 let plAltOpen = -1;     // 正在展开候选的行号
 let plSel = new Set();  // 播放列表里勾选的 rel；按 rel 记，排序/拖动都不会错位
+let lyData = null;      // 页6 最近一次 lyric scan 的结果
+let lyRoot = '';        // 检测时的 root（换了卡就作废重测）
 
 function toast(msg, ms=3200){ const t=$('#toast'); t.textContent=msg; t.classList.add('on');
   clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('on'), ms); }
@@ -678,6 +724,7 @@ async function loadIndex(){
   }
   if (!j.cached || !j.count){ if (!curJob) startJob(''); return; }
   files = j.files;
+  lyData = null;                     // 索引变了，歌词检测结果也作废
   buildFacets();                     // 歌手 / 专辑列表跟着索引重建
   badCache = j.bad || countBad();
   const alive = new Set(files.map(f => f.rel));
@@ -1635,6 +1682,7 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   if (t.dataset.p === 'p3') dupReviewStat();
   if (t.dataset.p === 'p4') trashStat();
   if (t.dataset.p === 'p5') renderStat();
+  if (t.dataset.p === 'p6') lyEnter();
 });
 /* ---------- 上次状态 ---------- */
 const SKEY = 'm3u_state_v3';
@@ -1657,14 +1705,15 @@ function saveState(){
       pl, chosen: [...chosen], q: $('#q').value, fqual: $('#fqual').value,
       outmode: $('#outmode').value, outdir: $('#outdir').value, fname: $('#fname').value,
       mode: $('#mode').value, prefix: $('#prefix').value, sep: $('#sep').value,
-      enc: $('#enc').value, header: $('#header').value, workers: $('#workers').value }));
+      enc: $('#enc').value, header: $('#header').value, workers: $('#workers').value,
+      lyDir: $('#lyDir').value, lyWhere: $('#lyWhere').value }));
   }catch(e){}
 }
 function applyState(){
   const s = loadState();
   if (!s) return;
   restoring = true;
-  ['outmode','outdir','fname','mode','prefix','sep','enc','header','q','fqual','workers'].forEach(k => {
+  ['outmode','outdir','fname','mode','prefix','sep','enc','header','q','fqual','workers','lyDir','lyWhere'].forEach(k => {
     const el = $('#' + k);
     if (el && s[k] != null && s[k] !== '') el.value = s[k];
   });
@@ -2136,6 +2185,310 @@ async function trashPurge(){
     await loadIndex();
     await trashStat();
   } finally { trashBar(); }
+}
+// ---------------- 页6：歌词管理 ----------------
+const LY_KIND = {same: '同目录', lrc: 'LRC 子目录', root: '根目录'};
+let lyCur = null;      // 搜词弹层上下文
+let lyMv = null;       // 移动/改名弹层上下文
+
+function lyDirVal(){
+  return ($('#lyDir').value || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+}
+function lyStem(name){ return name.replace(/\.[^.]+$/, ''); }
+function lyTargetPath(rel, where, ldir){
+  const i = rel.lastIndexOf('/');
+  const dir = i >= 0 ? rel.slice(0, i) : '';
+  const stem = lyStem(rel.slice(i + 1));
+  const pre = dir ? dir + '/' : '';
+  if (where === 'same') return pre + stem + '.lrc';
+  if (where === 'lrc')  return pre + 'LRC/' + stem + '.lrc';
+  const ld = ldir || lyDirVal() || '.downpic';
+  return ld + '/' + stem + '.lrc';
+}
+async function lyEnter(){
+  if (!files.length) return;                 // 索引还没载入，保留占位说明
+  if (!lyData || lyRoot !== ($('#drv').value || '')) await lyScan(true);
+  else lyRender();
+}
+async function lyScan(silent){
+  const root = $('#drv').value;
+  if (!root) return toast('先选卡根目录');
+  if (!files.length){ if (!silent) toast('先在页① 扫描 / 载入索引'); return; }
+  $('#lyStat').textContent = '检测中…';
+  const j = await api('/api/lyrics_scan', {root, lyric_dir: lyDirVal()});
+  if (j.error){ $('#lyStat').textContent = '未检测'; return toast(j.error, 5000); }
+  lyData = j; lyRoot = root;
+  if (j.lyric_dir && !lyDirVal()) $('#lyDir').value = j.lyric_dir;
+  lyRender();
+  if (!silent){
+    const c = j.kinds || {};
+    toast(`检测完成：${j.lyric_count} 个歌词文件，${(c.same||0)+(c.lrc||0)+(c.root||0)} 首歌有词`
+      + (j.orphans.length ? `，${j.orphans.length} 个没对上歌曲` : ''), 5000);
+  }
+}
+function lyFiltered(){
+  const mode = $('#lyFilter').value;
+  if (mode === 'orphan') return (lyData.orphans || []).map(o => ({orphan: o}));
+  const qs = ($('#lyQ').value || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const m = lyData.matched || {};
+  return files.filter(f => {
+    const st = m[f.rel];
+    if (mode === 'miss' && st) return false;
+    if (mode === 'have' && !st) return false;
+    if (!qs.length) return true;
+    const t = f.tag || {};
+    const s = (f.name + ' ' + f.dir + ' ' + (t.title||'') + ' ' + (t.artist||'') + ' ' + (t.album||'')).toLowerCase();
+    return qs.every(q => s.includes(q));
+  });
+}
+function lyRender(){
+  const box = $('#lyList'), st = $('#lyStat'), hint = $('#lyHint');
+  if (!lyData){
+    box.innerHTML = '<div class="empty">先在页① 扫描 / 载入索引，再点「检测歌词」</div>';
+    st.textContent = '未检测'; hint.textContent = '';
+    return;
+  }
+  if (lyRoot !== ($('#drv').value || '')){
+    box.innerHTML = '<div class="empty">卡根目录变了，请重新「检测歌词」</div>';
+    return;
+  }
+  const c = lyData.kinds || {};
+  const have = (c.same||0)+(c.lrc||0)+(c.root||0);
+  st.textContent = `有词 ${have}/${files.length} · 同目录 ${c.same||0} · LRC ${c.lrc||0} · 根目录 ${c.root||0}`
+    + (lyData.lyric_dir ? `（${lyData.lyric_dir}）` : '');
+  const mode = $('#lyFilter').value;
+  const arr = lyFiltered();
+  hint.textContent = `${arr.length} 条`;
+  if (!arr.length){
+    box.innerHTML = `<div class="empty">${mode==='miss' ? '没有缺歌词的歌' : '没有匹配的条目'}</div>`;
+    return;
+  }
+  if (mode === 'orphan'){
+    box.innerHTML = arr.slice(0, 800).map(({orphan: o}) => `
+      <div class="lyrow">
+        <span class="lnm" title="${escA(o.p)}">${esc(o.p.split('/').pop())}</span>
+        <span class="lar"></span>
+        <span class="lb none">没对上</span>
+        <span class="lp" title="${escA(o.p)}">${esc(o.p)}</span>
+        <span class="lact"><span class="dim2">${fmtSize(o.size || 0)}</span></span>
+      </div>`).join('')
+      + (arr.length > 800 ? '<div class="empty">仅显示前 800 条</div>' : '');
+    return;
+  }
+  const cap = 500, m = lyData.matched || {};
+  box.innerHTML = arr.slice(0, cap).map(f => {
+    const t = f.tag || {};
+    const title = t.title || lyStem(f.name);
+    const hit = m[f.rel];
+    const k = hit ? hit.k : '';
+    return `<div class="lyrow" data-rel="${escA(f.rel)}">
+      <span class="lnm" title="${escA(f.rel)}">${esc(title)}</span>
+      <span class="lar">${esc(t.artist || '')}</span>
+      <span class="lb ${k || 'none'}">${hit ? (LY_KIND[k] || k) : '无歌词'}</span>
+      <span class="lf" title="${escA(hit ? hit.p : '')}">${esc(hit ? hit.p.split('/').pop() : '')}</span>
+      <span class="lact">
+        <button class="ghost" data-rel="${escA(f.rel)}" onclick="lySearch(this.dataset.rel)">${hit ? '换词' : '搜词'}</button>
+        ${hit ? `<button class="ghost" data-rel="${escA(f.rel)}" onclick="lyView(this.dataset.rel)">查看</button>
+        <button class="ghost" data-rel="${escA(f.rel)}" onclick="lyMoveDialog(this.dataset.rel)">移动/改名</button>` : ''}
+      </span>
+    </div>`;
+  }).join('') + (arr.length > cap ? `<div class="empty">仅显示前 ${cap} 条，用搜索或筛选缩小范围</div>` : '');
+}
+
+/* 在线搜词弹层 */
+function lySearch(rel){
+  const f = files.find(x => x.rel === rel);
+  if (!f) return;
+  const t = f.tag || {};
+  lyCur = {rel, title: t.title || lyStem(f.name), artist: t.artist || '', dur: t.dur || 0,
+           text: '', info: null, cands: []};
+  const kw = (lyCur.title + ' ' + (t.artist || '')).trim();
+  openMask('搜歌词：' + lyCur.title + (lyCur.artist ? ' — ' + lyCur.artist : ''), `
+    <div style="padding:10px 12px;display:flex;gap:6px;align-items:center;border-bottom:1px solid var(--line)">
+      <input id="lyKw" type="text" value="${escA(kw)}" style="flex:1;min-width:0"
+             placeholder="搜索词：歌名 歌手" onkeydown="if(event.key==='Enter')lyDoSearch()">
+      <button class="pri" onclick="lyDoSearch()">搜索</button>
+    </div>
+    <div id="lyCands" style="max-height:32vh;overflow:auto"><div class="empty">搜索中…</div></div>
+    <div id="lyPrevWrap" style="display:none;border-top:1px solid var(--line)">
+      <div style="padding:7px 12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span id="lyPrevInfo" class="dim2"></span>
+        <span style="flex:1"></span>
+        <span class="dim2">存到</span>
+        <select id="lyModalWhere" onchange="lyUpdTarget()">
+          <option value="root">根歌词目录</option>
+          <option value="same">同目录同名</option>
+          <option value="lrc">同目录 LRC 子目录</option>
+        </select>
+        <span id="lyTarget" class="dim2" style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+        <button class="pri" onclick="lySaveCur()">保存到卡上</button>
+      </div>
+      <pre id="lyPrev" style="height:190px"></pre>
+    </div>`);
+  $('#lyModalWhere').value = $('#lyWhere').value || 'root';
+  lyDoSearch();
+}
+async function lyDoSearch(){
+  if (!lyCur) return;
+  const kw = ($('#lyKw').value || '').trim();
+  if (!kw) return toast('搜索词是空的');
+  const box = $('#lyCands');
+  box.innerHTML = '<div class="empty">搜索中…</div>';
+  $('#lyPrevWrap').style.display = 'none'; lyCur.text = ''; lyCur.info = null;
+  const j = await api('/api/lyric_search', {keyword: kw});
+  if (j.error){ box.innerHTML = `<div class="empty">${esc(j.error)}</div>`; return; }
+  const dur = lyCur.dur || 0;
+  // 排序：歌名对上 > 歌手对上 > 时长接近；翻唱/伴奏/纯音乐往后放
+  const norm = s => String(s || '').toLowerCase()
+    .replace(/[（(【\[].*?[）)】\]]/g, '')
+    .replace(/[\s\-_·・.,!?~～:：'"’“”]/g, '');
+  const wantT = norm(lyCur.title), wantA = norm(lyCur.artist);
+  const isKtv = s => /翻自|翻唱|伴奏|纯音乐|钢琴版|吉他版|cover|off\s*vocal|instrumental|karaoke|kara|インスト|カラオケ/i.test(s || '');
+  const score = it => {
+    const t = norm(it.title), a = norm(it.artist);
+    const exact = t === wantT;
+    const close = exact || (wantT && (t.includes(wantT) || (t && wantT.includes(t))));
+    const artistHit = wantA && a && (a.includes(wantA) || wantA.includes(a));
+    const dd = (dur && it.dur) ? Math.abs(it.dur - dur) : 9999;
+    return (exact ? 0 : (close ? 1 : 2)) * 100000
+      + (artistHit ? 0 : 1) * 20000
+      + (isKtv(it.title) ? 5000 : 0)
+      + Math.min(dd, 9999);
+  };
+  const arr = (j.items || []).map((it, i) => ({it, i, sc: score(it)}))
+    .sort((a, b) => (a.sc - b.sc) || (a.i - b.i)).map(x => x.it);
+  lyCur.cands = arr;
+  if (!arr.length){
+    const errs = Object.entries(j.errors || {}).map(([k, v]) => `${k}: ${v}`).join('；');
+    box.innerHTML = `<div class="empty">没搜到${errs ? '（' + esc(errs) + '）' : ''}，换个关键词试试</div>`;
+    return;
+  }
+  box.innerHTML = arr.map((it, i) => `
+    <div class="mrow" data-i="${i}" onclick="lyPick(${i})">
+      <span class="kindtag">${it.src === 'kugou' ? '酷狗' : '网易'}</span>
+      <span class="nm">${esc(it.title)}</span>
+      <span class="dr">${esc([it.artist, it.album].filter(Boolean).join(' · '))}</span>
+      <span class="sz">${it.dur ? mmss(it.dur) : ''}</span>
+    </div>`).join('');
+}
+async function lyPick(i){
+  const it = (lyCur && lyCur.cands || [])[i];
+  if (!it) return;
+  document.querySelectorAll('#lyCands .mrow').forEach(el => {
+    el.style.background = (+el.dataset.i === i) ? '#233050' : '';
+  });
+  const j = await api('/api/lyric_fetch', {src: it.src, id: it.id, dur: it.dur});
+  if (j.error) return toast(j.error, 5000);
+  if (!lyCur) return;
+  lyCur.text = j.text || ''; lyCur.info = it;
+  $('#lyPrevWrap').style.display = '';
+  $('#lyPrevInfo').textContent = `${it.src === 'kugou' ? '酷狗' : '网易云'} · ${it.title}`
+    + `${it.artist ? ' — ' + it.artist : ''} · ${lyCur.text.length} 字`;
+  $('#lyPrev').textContent = lyCur.text.slice(0, 5000) + (lyCur.text.length > 5000 ? '\n…' : '');
+  lyUpdTarget();
+}
+function lyUpdTarget(){
+  if (!lyCur) return;
+  const w = ($('#lyModalWhere') || {}).value || 'root';
+  if ($('#lyTarget')) $('#lyTarget').textContent = lyTargetPath(lyCur.rel, w, lyDirVal());
+}
+async function lySaveCur(){
+  if (!lyCur || !lyCur.text) return toast('先选一条候选');
+  const where = ($('#lyModalWhere') || {}).value || 'root';
+  const path = lyTargetPath(lyCur.rel, where, lyDirVal());
+  const root = $('#drv').value;
+  let j = await api('/api/lyric_save', {root, path, text: lyCur.text});
+  if (j.conflict){
+    if (!confirm(`目标已存在：\n${j.path}\n\n覆盖它？`)) return;
+    j = await api('/api/lyric_save', {root, path, text: lyCur.text, overwrite: true});
+  }
+  if (j.error) return toast(j.error, 5000);
+  toast(`已保存歌词 → ${j.path}（${j.bytes} 字节）`, 6000);
+  closeMask(); lyCur = null; lyData = null;
+  await lyScan(true);
+}
+
+/* 查看 / 移动改名 */
+async function lyView(rel){
+  const hit = lyData && lyData.matched[rel];
+  if (!hit) return;
+  const j = await api('/api/lyric_read', {root: $('#drv').value, path: hit.p});
+  if (j.error) return toast(j.error);
+  openMask('歌词：' + hit.p.split('/').pop(), `
+    <div style="padding:8px 12px;display:flex;gap:8px;align-items:center">
+      <span class="dim2" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(hit.p)} · ${j.size} 字节</span>
+      <button class="ghost" id="lyViewMove">移动/改名</button>
+    </div>
+    <pre style="height:300px;border-top:1px solid var(--line)">${esc(j.text.slice(0, 8000))}</pre>`);
+  const b = $('#lyViewMove');
+  if (b) b.onclick = () => lyMoveDialog(rel);
+}
+function lyMoveDialog(rel){
+  const hit = lyData && lyData.matched[rel];
+  if (!hit) return;
+  const cur = hit.p, curName = cur.split('/').pop();
+  const ldir = lyData.lyric_dir || lyDirVal() || '.downpic';
+  openMask('移动 / 改名歌词', `
+    <div style="padding:12px;display:flex;flex-direction:column;gap:8px;min-width:min(520px,86vw)">
+      <div class="dim2" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">当前：${esc(cur)}</div>
+      <div style="display:flex;gap:6px;align-items:center"><span class="dim2" style="width:64px;flex:none">目标位置</span>
+        <select id="lyMvWhere" onchange="lyMvUpd()" style="flex:1">
+          <option value="same">同目录（跟歌曲放一起）</option>
+          <option value="lrc">同目录 LRC 子目录</option>
+          <option value="root">根歌词目录（${esc(ldir)}）</option>
+          <option value="custom">自定义目录…</option>
+        </select></div>
+      <div id="lyMvCustomWrap" style="display:none;gap:6px;align-items:center"><span class="dim2" style="width:64px;flex:none">自定义</span>
+        <input id="lyMvCustom" type="text" placeholder="相对卡根的目录，例如 other/LRC" style="flex:1" oninput="lyMvUpd()"></div>
+      <div style="display:flex;gap:6px;align-items:center"><span class="dim2" style="width:64px;flex:none">文件名</span>
+        <input id="lyMvName" type="text" value="${escA(curName)}" style="flex:1" oninput="lyMvUpd()"></div>
+      <div class="dim2" id="lyMvPreview" style="word-break:break-all"></div>
+      <div style="display:flex;gap:6px;justify-content:flex-end;padding-top:4px">
+        <button class="ghost" onclick="closeMask()">取消</button>
+        <button class="pri" onclick="lyDoMove()">移动</button>
+      </div>
+    </div>`);
+  lyMv = {rel, src: cur};
+  $('#lyMvWhere').value = 'same';
+  lyMvUpd();
+}
+function lyMvDst(){
+  if (!lyMv) return '';
+  const rel = lyMv.rel, w = $('#lyMvWhere').value;
+  let name = ($('#lyMvName').value || '').trim();
+  if (!name) return '';
+  if (!/\.lrc$/i.test(name)) name += '.lrc';
+  const i = rel.lastIndexOf('/');
+  const dir = i >= 0 ? rel.slice(0, i) : '';
+  let d;
+  if (w === 'same') d = dir;
+  else if (w === 'lrc') d = (dir ? dir + '/' : '') + 'LRC';
+  else if (w === 'root') d = (lyData && lyData.lyric_dir) || lyDirVal() || '.downpic';
+  else d = ($('#lyMvCustom').value || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') || dir;
+  return (d ? d + '/' : '') + name;
+}
+function lyMvUpd(){
+  if (!lyMv) return;
+  const w = $('#lyMvWhere').value;
+  $('#lyMvCustomWrap').style.display = w === 'custom' ? 'flex' : 'none';
+  const dst = lyMvDst();
+  $('#lyMvPreview').textContent = dst ? `将变为：${dst}` + (dst === lyMv.src ? '（没有变化）' : '') : '文件名不能为空';
+}
+async function lyDoMove(){
+  if (!lyMv) return;
+  const to = lyMvDst();
+  if (!to) return toast('文件名不能为空');
+  if (to === lyMv.src) return toast('位置和名字都没变');
+  const root = $('#drv').value;
+  let j = await api('/api/lyric_move', {root, from: lyMv.src, to});
+  if (j.conflict){
+    if (!confirm(`目标已存在：\n${j.path}\n\n覆盖它？`)) return;
+    j = await api('/api/lyric_move', {root, from: lyMv.src, to, overwrite: true});
+  }
+  if (j.error) return toast(j.error, 5000);
+  toast(`已移动到 ${j.to}`, 5000);
+  closeMask(); lyMv = null; lyData = null;
+  await lyScan(true);
 }
 </script></body></html>
 """

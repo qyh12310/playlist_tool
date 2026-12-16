@@ -18,6 +18,7 @@ from dupes import (DUP_OPTS_DEFAULT, _dnorm, _dup_parts, find_duplicates,
                    move_dupes, purge_dupes, restore_dupes, review_stat)
 from indexer import (JOBS, _job_new, _repair_worker, _retag_worker, _scan_worker,
                      _verify_worker)
+import lyrics as lyriclib
 from m3u import (build_lines, find_m3u, missing_rels, norm_sep, parse_m3u,
                  read_any, rewrite_one, rewrite_one_preview, write_text)
 from webui import HTML
@@ -503,6 +504,42 @@ class Handler(BaseHTTPRequestHandler):
             played = len(todo)
             return {'ok': True, 'played': played, 'skipped': skipped[:50],
                     'skipped_count': len(skipped)}
+
+        # ---- 歌词：扫描定位 / 在线搜索 / 写入 / 移动改名 / 读取 ----
+        if path == '/api/lyrics_scan':
+            root = os.path.abspath(d.get('root') or '')
+            if not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            c = load_cache(root)
+            if not c:
+                return {'error': '还没有这个卡的索引，先在页① 点「扫描 / 载入」'}
+            return lyriclib.scan(root, c['files'], d.get('lyric_dir') or '')
+
+        if path == '/api/lyric_search':
+            return lyriclib.search(d.get('keyword') or '', int(d.get('limit') or 8))
+
+        if path == '/api/lyric_fetch':
+            return lyriclib.fetch(d.get('src') or '', d.get('id') or '', d.get('dur') or 0)
+
+        if path == '/api/lyric_save':
+            root = d.get('root') or ''
+            if not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            return lyriclib.save(root, d.get('path') or '', d.get('text') or '',
+                                 bool(d.get('overwrite')))
+
+        if path == '/api/lyric_move':
+            root = d.get('root') or ''
+            if not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            return lyriclib.move(root, d.get('from') or '', d.get('to') or '',
+                                 bool(d.get('overwrite')))
+
+        if path == '/api/lyric_read':
+            root = d.get('root') or ''
+            if not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            return lyriclib.read(root, d.get('path') or '')
 
         if path == '/api/reveal':
             p = d.get('path') or ''

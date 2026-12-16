@@ -211,6 +211,14 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 .lyrow .lact{flex:none;display:flex;gap:4px;margin-left:auto}
 .lyrow .lact button{padding:2px 7px;font-size:11px}
 .lyrow .lp{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#8e9ab3;font-size:11px}
+.lyrow .lyck{flex:none;accent-color:#4c8dff;margin:0}
+.lyrow.on{background:#1c2a3f}
+.lymrow{display:flex;gap:8px;align-items:flex-start;padding:6px 10px;border-bottom:1px solid #1d2129;font-size:12px}
+.lymrow .lf{flex:0 1 34%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#8e9ab3}
+.lymrow .lt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e6ecf7}
+.lymrow .lm{flex:none;font-size:10px;padding:1px 6px;border-radius:9px;border:1px solid #8b93a755;color:#8b93a7}
+.lymrow .lm.ok{color:#6fcf97;border-color:#6fcf9755}
+.lymrow .lm.no{color:#ff8f8f;border-color:#ff8f8f55}
 .kindtag{flex:none;font-size:10px;padding:0 5px;border-radius:3px;border:1px solid #8b93a755;color:#9fb0cc}
 </style></head><body>
 
@@ -535,6 +543,16 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
         <option value="orphan">歌词没对上歌曲</option>
       </select>
       <span id="lyHint" class="dim2"></span>
+    </div>
+    <div class="bar" id="lyOrphanBar" style="display:none">
+      <label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer">
+        <input type="checkbox" id="lyOrphanAll" onchange="lyOrphanAllToggle(this.checked)" style="accent-color:#4c8dff"> 全选</label>
+      <span id="lyOrphanCnt" class="dim2">已选 0 个</span>
+      <span style="flex:1"></span>
+      <button class="ghost" id="lyOrphanHide" disabled onclick="lyHideSel()"
+              title="改名为 .lrc.bak，不再被当成歌词（文件还在，不会删除）">隐藏（改后缀）</button>
+      <button class="pri" id="lyOrphanGo" disabled onclick="lyMatchOpen()"
+              title="只配给还没有歌词的歌曲，不抢已有歌词；纯音乐/伴奏跳过">匹配到缺词歌曲…</button>
     </div>
     <div class="list" id="lyList"><div class="empty">先在页① 扫描 / 载入索引，再点「检测歌词」<br>会核对每首歌的：同目录同名 .lrc ｜ 同目录 LRC 子目录 ｜ 卡根歌词目录（默认 .downpic）</div></div>
   </div>
@@ -2192,6 +2210,8 @@ async function trashPurge(){
 const LY_KIND = {same: '同目录', lrc: 'LRC 子目录', root: '根目录'};
 let lyCur = null;      // 搜词弹层上下文
 let lyMv = null;       // 移动/改名弹层上下文
+let lyOrphanSel = new Set();   // 闲置歌词里勾选的 rel
+let lyMatchCtx = null; // 匹配闲置歌词弹层上下文
 
 function lyDirVal(){
   return ($('#lyDir').value || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
@@ -2220,6 +2240,7 @@ async function lyScan(silent){
   const j = await api('/api/lyrics_scan', {root, lyric_dir: lyDirVal()});
   if (j.error){ $('#lyStat').textContent = '未检测'; return toast(j.error, 5000); }
   lyData = j; lyRoot = root;
+  lyOrphanSel.clear();
   if (j.lyric_dir && !lyDirVal()) $('#lyDir').value = j.lyric_dir;
   lyRender();
   if (!silent){
@@ -2248,10 +2269,12 @@ function lyRender(){
   if (!lyData){
     box.innerHTML = '<div class="empty">先在页① 扫描 / 载入索引，再点「检测歌词」</div>';
     st.textContent = '未检测'; hint.textContent = '';
+    lyOrphanBar();
     return;
   }
   if (lyRoot !== ($('#drv').value || '')){
     box.innerHTML = '<div class="empty">卡根目录变了，请重新「检测歌词」</div>';
+    lyOrphanBar();
     return;
   }
   const c = lyData.kinds || {};
@@ -2263,11 +2286,14 @@ function lyRender(){
   hint.textContent = `${arr.length} 条`;
   if (!arr.length){
     box.innerHTML = `<div class="empty">${mode==='miss' ? '没有缺歌词的歌' : '没有匹配的条目'}</div>`;
+    lyOrphanBar();
     return;
   }
   if (mode === 'orphan'){
     box.innerHTML = arr.slice(0, 800).map(({orphan: o}) => `
-      <div class="lyrow">
+      <div class="lyrow${lyOrphanSel.has(o.p) ? ' on' : ''}">
+        <input type="checkbox" class="lyck" data-p="${escA(o.p)}" ${lyOrphanSel.has(o.p) ? 'checked' : ''}
+               onchange="lyOrphanToggle(this)">
         <span class="lnm" title="${escA(o.p)}">${esc(o.p.split('/').pop())}</span>
         <span class="lar"></span>
         <span class="lb none">没对上</span>
@@ -2275,6 +2301,7 @@ function lyRender(){
         <span class="lact"><span class="dim2">${fmtSize(o.size || 0)}</span></span>
       </div>`).join('')
       + (arr.length > 800 ? '<div class="empty">仅显示前 800 条</div>' : '');
+    lyOrphanBar();
     return;
   }
   const cap = 500, m = lyData.matched || {};
@@ -2295,6 +2322,130 @@ function lyRender(){
       </span>
     </div>`;
   }).join('') + (arr.length > cap ? `<div class="empty">仅显示前 ${cap} 条，用搜索或筛选缩小范围</div>` : '');
+  lyOrphanBar();
+}
+
+/* 闲置歌词：多选 / 匹配到缺词歌曲 / 改后缀隐藏 */
+function lyOrphanBar(){
+  const bar = $('#lyOrphanBar');
+  if (!bar) return;
+  const show = $('#lyFilter').value === 'orphan' && !!lyData && lyRoot === ($('#drv').value || '');
+  bar.style.display = show ? 'flex' : 'none';
+  if (!show) return;
+  const vis = [...document.querySelectorAll('#lyList .lyck')];
+  const selVis = vis.filter(el => lyOrphanSel.has(el.dataset.p)).length;
+  $('#lyOrphanCnt').textContent = `已选 ${lyOrphanSel.size} 个` + (vis.length ? ` / 当前 ${vis.length} 条` : '');
+  const all = $('#lyOrphanAll');
+  all.checked = vis.length > 0 && selVis === vis.length;
+  all.indeterminate = selVis > 0 && selVis < vis.length;
+  $('#lyOrphanGo').disabled = !lyOrphanSel.size;
+  $('#lyOrphanHide').disabled = !lyOrphanSel.size;
+}
+function lyOrphanToggle(el){
+  const p = el.dataset.p;
+  if (el.checked) lyOrphanSel.add(p); else lyOrphanSel.delete(p);
+  const row = el.closest('.lyrow');
+  if (row) row.classList.toggle('on', el.checked);
+  lyOrphanBar();
+}
+function lyOrphanAllToggle(on){
+  document.querySelectorAll('#lyList .lyck').forEach(el => {
+    if (on) lyOrphanSel.add(el.dataset.p); else lyOrphanSel.delete(el.dataset.p);
+    el.checked = on;
+    const row = el.closest('.lyrow');
+    if (row) row.classList.toggle('on', on);
+  });
+  lyOrphanBar();
+}
+function lyMatchOpen(){
+  const rels = [...lyOrphanSel];
+  if (!rels.length) return toast('先勾选要匹配的闲置歌词');
+  const ldir = (lyData && lyData.lyric_dir) || lyDirVal() || '.downpic';
+  lyMatchCtx = {orphans: rels, items: []};
+  openMask('匹配闲置歌词到缺词歌曲', `
+    <div style="padding:12px;display:flex;flex-direction:column;gap:8px;min-width:min(760px,90vw)">
+      <div class="dim2">已选 ${rels.length} 个闲置歌词。只配给<b>还没有歌词</b>的歌曲，纯音乐 / 伴奏跳过，已有歌词的同名歌曲不抢。</div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <span class="dim2">匹配到</span>
+        <select id="lyMatchWhere" onchange="lyMatchDryRun()">
+          <option value="same">同目录（跟歌曲放一起）</option>
+          <option value="root">根歌词目录（${esc(ldir)}）</option>
+        </select>
+        <label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer">
+          <input type="checkbox" id="lyMatchHide" checked onchange="lyMatchDryRun()" style="accent-color:#4c8dff">
+          没匹配上的改名为 .lrc.bak（不再显示）</label>
+      </div>
+      <div id="lyMatchSum" class="dim2">分析中…</div>
+      <div id="lyMatchList" style="max-height:46vh;overflow:auto;border:1px solid var(--line);border-radius:6px;background:#12151c"></div>
+      <div style="display:flex;gap:6px;justify-content:flex-end">
+        <button class="ghost" onclick="closeMask()">取消</button>
+        <button class="pri" id="lyMatchGo" disabled onclick="lyMatchApply()">执行</button>
+      </div>
+    </div>`);
+  lyMatchDryRun();
+}
+async function lyMatchDryRun(){
+  if (!lyMatchCtx) return;
+  const box = $('#lyMatchList'), sum = $('#lyMatchSum'), go = $('#lyMatchGo');
+  if (!box) return;
+  box.innerHTML = '<div class="empty">分析中…</div>';
+  go.disabled = true;
+  const hide = $('#lyMatchHide').checked;
+  const j = await api('/api/lyric_orphan_match', {
+    root: $('#drv').value, orphans: lyMatchCtx.orphans,
+    where: $('#lyMatchWhere').value, lyric_dir: (lyData && lyData.lyric_dir) || lyDirVal(),
+    dry_run: true });
+  if (j.error){ sum.textContent = j.error; box.innerHTML = `<div class="empty">${esc(j.error)}</div>`; return; }
+  const items = lyMatchCtx.items = j.items || [];
+  const ok = items.filter(x => x.status === 'match' && !x.exists);
+  const bad = items.filter(x => x.status === 'match' && x.exists);
+  const oc = items.filter(x => x.status === 'occupied');
+  const no = items.filter(x => x.status === 'none');
+  const unm = oc.length + no.length;
+  const hideN = hide ? unm : 0;
+  const nameOf = p => p.split('/').pop();
+  box.innerHTML = items.map(x => {
+    const src = `<span class="lf" title="${escA(x.from)}">${esc(nameOf(x.from))}</span>`;
+    if (x.status === 'match'){
+      return `<div class="lymrow">${src}<span class="lm ${x.exists ? 'no' : 'ok'}">${x.exists ? '目标已存在' : '匹配'}</span>
+        <span class="lt" title="${escA(x.audio)}">→ ${esc(x.title)}${x.artist ? ' — ' + esc(x.artist) : ''}</span>
+        <span class="lf" style="flex:none" title="${escA(x.to)}">${esc(x.to.split('/').pop())}</span></div>`;
+    }
+    const why = x.status === 'occupied' ? '对应歌曲已有歌词，不覆盖' : '没找到对应歌曲';
+    return `<div class="lymrow">${src}<span class="lm no">${x.status === 'occupied' ? '已配词' : '未找到'}</span>
+      <span class="lt">${why}${hide ? '；将改名为 .lrc.bak' : '；保留原样'}</span></div>`;
+  }).join('');
+  sum.textContent = `可匹配 ${ok.length} 个（移到 ${$('#lyMatchWhere').value === 'root' ? '根歌词目录' : '同目录'}）`
+    + (bad.length ? ` · 目标已存在 ${bad.length} 个（会跳过，不隐藏）` : '')
+    + ` · 已有歌词未动 ${oc.length} 个 · 找不到 ${no.length} 个`
+    + (hideN ? ` → ${hideN} 个将改名隐藏` : '');
+  const act = ok.length ? ok.length : 0;
+  go.disabled = !(act + hideN);
+  go.textContent = `执行${act || hideN ? `（移动 ${act}${hideN ? '，隐藏 ' + hideN : ''}）` : ''}`;
+}
+async function lyMatchApply(){
+  if (!lyMatchCtx) return;
+  const hide = $('#lyMatchHide').checked;
+  // 按当前选项重新确认一遍，避免预览后改了选项却按旧计划执行
+  const j = await api('/api/lyric_orphan_match', {
+    root: $('#drv').value, orphans: lyMatchCtx.orphans,
+    where: $('#lyMatchWhere').value, lyric_dir: (lyData && lyData.lyric_dir) || lyDirVal(),
+    dry_run: false, hide_unmatched: hide });
+  if (j.error) return toast(j.error, 5000);
+  toast(`已移动 ${j.moved || 0} 个歌词` + (j.hidden ? `，隐藏 ${j.hidden} 个` : '')
+    + (j.errors && j.errors.length ? `，${j.errors.length} 个失败：${j.errors[0].error}` : ''), 8000);
+  closeMask(); lyMatchCtx = null; lyOrphanSel.clear(); lyData = null;
+  await lyScan(true);
+}
+async function lyHideSel(){
+  const rels = [...lyOrphanSel];
+  if (!rels.length) return toast('先勾选要隐藏的闲置歌词');
+  if (!confirm(`把选中的 ${rels.length} 个闲置歌词改名为 .lrc.bak？\n\n文件不会被删除，只是不再被当成歌词显示。`)) return;
+  const j = await api('/api/lyric_hide', {root: $('#drv').value, paths: rels});
+  if (j.error) return toast(j.error, 5000);
+  toast(`已隐藏 ${(j.hidden || []).length} 个` + (j.errors && j.errors.length ? `，${j.errors.length} 个失败` : ''), 6000);
+  lyOrphanSel.clear(); lyData = null;
+  await lyScan(true);
 }
 
 /* 在线搜词弹层 */

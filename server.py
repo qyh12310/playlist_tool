@@ -542,6 +542,60 @@ class Handler(BaseHTTPRequestHandler):
                 return {'error': '卡根目录无效'}
             return lyriclib.read(root, d.get('path') or '')
 
+        if path == '/api/lyric_orphan_match':
+            root = os.path.abspath(d.get('root') or '')
+            if not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            c = load_cache(root)
+            if not c:
+                return {'error': '还没有这个卡的索引，先在页① 点「扫描 / 载入」'}
+            lyric_dir = d.get('lyric_dir') or ''
+            s = lyriclib.scan(root, c['files'], lyric_dir)
+            orphan_set = {o['p'] for o in s['orphans']}
+            wanted = []
+            for x in d.get('orphans') or []:
+                try:
+                    x = lyriclib.norm_rel(x)
+                except ValueError:
+                    continue
+                if x in orphan_set and x not in wanted:
+                    wanted.append(x)
+            if not wanted:
+                return {'error': '没有选中仍处于闲置状态的歌词'}
+            where = d.get('where') if d.get('where') in ('same', 'root') else 'same'
+            ldir = lyric_dir or s['lyric_dir']
+            plan = lyriclib.plan_orphans(root, c['files'], wanted, s['matched'], where, ldir)
+            if d.get('dry_run'):
+                return {'ok': True, 'where': where, 'lyric_dir': ldir, 'items': plan}
+            hide_unmatched = bool(d.get('hide_unmatched'))
+            moved, hidden, errors, done = 0, 0, [], []
+            for it in plan:
+                if it['status'] == 'match':
+                    if it.get('exists'):
+                        errors.append({'from': it['from'], 'error': '目标已存在：' + it['to']})
+                        continue
+                    r = lyriclib.move(root, it['from'], it['to'])
+                    if r.get('ok'):
+                        moved += 1
+                        done.append({'from': it['from'], 'to': it['to'], 'action': 'move'})
+                    else:
+                        errors.append({'from': it['from'], 'error': r.get('error') or '移动失败'})
+                elif hide_unmatched:
+                    r = lyriclib.hide_one(root, it['from'])
+                    if r.get('ok'):
+                        hidden += 1
+                        done.append({'from': it['from'], 'to': r['to'], 'action': 'hide'})
+                    else:
+                        errors.append({'from': it['from'], 'error': r.get('error') or '隐藏失败'})
+            return {'ok': True, 'moved': moved, 'hidden': hidden, 'errors': errors, 'done': done}
+
+        if path == '/api/lyric_hide':
+            root = os.path.abspath(d.get('root') or '')
+            if not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            paths = d.get('paths') or d.get('orphans') or []
+            return lyriclib.hide_many(root, paths)
+
         if path == '/api/reveal':
             p = d.get('path') or ''
             try:

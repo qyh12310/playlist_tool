@@ -12,7 +12,9 @@
 """
 import json
 import os
+import re
 import threading
+import unicodedata
 import urllib.parse
 import urllib.request
 
@@ -161,6 +163,236 @@ def scan(root, files, lyric_dir=''):
             'root': sum(1 for v in matched.values() if v['k'] == 'root'),
         },
     }
+
+
+# ---------------------------------------------------------------- 闲置歌词 -> 缺词歌曲
+
+# 纯音乐 / 伴奏类音频不参与匹配（歌词配上去没有意义）。
+# 「piano ver.」这类通常也是无人的器乐版，一并避开。
+_INSTR_RE = re.compile(
+    r'(?i)(?:^|[\s\(\[（【_.\-])'
+    r'(?:instrumental|inst\.?|off[\s_\-]*vocal|karaoke|backing[\s_\-]*track|'
+    r'minus[\s_\-]*one|piano[\s_\-]*(?:ver\.?|version)|music[\s_\-]*box|'
+    r'伴奏|纯音乐|纯音楽|インスト(?:ゥルメンタル)?|オフボーカル|カラオケ|無人声|无人声)'
+    r'(?=$|[\s\)\]）】_.\-])'
+)
+_LY_BR = re.compile(r'[\(（\[【][^\)）\]】]*[\)）\]】]')
+_LY_NUM = re.compile(r'^\s*\d{1,3}\s*[.\-_、)）]\s*')
+_LY_DASH_LOOSE = re.compile(r'\s+[-–—－]\s*|\s*[-–—－]\s+')
+_LY_DASH_TIGHT = re.compile(r'[-–—－]')
+
+
+def _ly_key(s):
+    """NFKC + 小写 + 只留字母数字和 CJK/假名，用于标题比对。"""
+    x = unicodedata.normalize('NFKC', s or '').casefold()
+    return re.sub(r'[^0-9a-z\u3040-\u30ff\u4e00-\u9fff]+', '', x)
+
+
+def _ly_keys(s):
+    """一个名字的多个 key：原样 + 去掉括号内容（版本/译名括号）。"""
+    x = unicodedata.normalize('NFKC', s or '').casefold()
+    out = {_ly_key(x), _ly_key(_LY_BR.sub(' ', x))}
+    out.discard('')
+    return out
+
+
+def _ly_strip_num(s):
+    return _LY_NUM.sub('', s or '').strip()
+
+
+def _is_instrumental(f):
+    t = f.get('tag') or {}
+    return any(_INSTR_RE.search(x or '') for x in (t.get('title'), f.get('name')))
+
+
+def _audio_title_keys(f):
+    t = f.get('tag') or {}
+    ks = set()
+    if t.get('title'):
+        ks |= _ly_keys(t['title'])
+    stem = os.path.splitext(f.get('name') or '')[0]
+    if stem:
+        s = _ly_strip_num(stem)
+        ks |= _ly_keys(s)
+        parts = _LY_DASH_LOOSE.split(s)
+        if len(parts) >= 2:
+            ks |= _ly_keys(parts[1])
+            ks |= _ly_keys(parts[-1])
+    ks.discard('')
+    return ks
+
+
+def _audio_artist_keys(f):
+    t = f.get('tag') or {}
+    s = t.get('artist') or ''
+    if not s:
+        stem = _ly_strip_num(os.path.splitext(f.get('name') or '')[0])
+        parts = _LY_DASH_LOOSE.split(stem)
+        if len(parts) >= 2:
+            s = parts[0]
+    return _ly_keys(s)
+
+
+def _orphan_key_scores(rel):
+    """从闲置歌词文件名推出可能的歌名 key -> 基础分。
+    - 整个文件名（去序号、去括号）最可信（3）
+    - 横线分隔的两侧（`歌手 - 歌名` / `歌名-歌手`）次之（松 2 / 紧 1）
+    - 空格分词后去掉末段（`歌名 歌手`）最低（1），实际命中时还要求歌手对得上
+    """
+    stem = _ly_strip_num(os.path.splitext(os.path.basename(rel))[0])
+    out = {}
+
+    def add(k, sc):
+        if k and sc > out.get(k, 0):
+            out[k] = sc
+
+    for k in _ly_keys(stem):
+        add(k, 3)
+    for pat, sc in ((_LY_DASH_LOOSE, 2), (_LY_DASH_TIGHT, 1)):
+        parts = pat.split(stem)
+        if len(parts) >= 2:
+            for x in parts:
+                for k in _ly_keys(_ly_strip_num(x)):
+                    add(k, sc)
+    toks = stem.split()
+    if len(toks) >= 2:
+        for k in _ly_keys(' '.join(toks[:-1])):
+            add(k, 1)
+    return out, _ly_key(stem)
+
+
+def _dest_for(audio_rel, where, ldir):
+    d, _, fn = audio_rel.rpartition('/')
+    stem = os.path.splitext(fn)[0]
+    if where == 'root':
+        return ((norm_rel(ldir) + '/') if norm_rel(ldir) else '') + stem + LYRIC_EXT
+    return (d + '/' if d else '') + stem + LYRIC_EXT
+
+
+def plan_orphans(root, files, orphan_rels, matched, where='same', lyric_dir=''):
+    """为选中的闲置歌词找「缺歌词、非伴奏」的歌曲，返回逐一计划。
+    结果条目：
+      status='match'    -> 带 audio / to / title / artist / dur / alts
+      status='occupied' -> 有对得上的歌，但都已经有别的歌词（不抢）
+      status='none'     -> 没找到对得上的歌
+    同一个缺词歌曲只会分给第一条闲置歌词，后面的变 occupied/none。
+    """
+    root_abs = os.path.abspath(root)
+    matched_set = set(matched or ())
+    ldir = ''
+    if lyric_dir:
+        try:
+            ldir = norm_rel(lyric_dir)
+        except ValueError:
+            ldir = ''
+    if not ldir:
+        try:
+            ldir = suggest_dir(list_lyrics(root_abs)) or '.downpic'
+        except OSError:
+            ldir = '.downpic'
+
+    idx_avail, idx_used = {}, {}
+    for f in files:
+        if _is_instrumental(f):
+            continue
+        ks = _audio_title_keys(f)
+        if not ks:
+            continue
+        ent = (f, _audio_artist_keys(f))
+        target = idx_used if f.get('rel') in matched_set else idx_avail
+        for k in ks:
+            target.setdefault(k, []).append(ent)
+
+    def _variant_penalty(f):
+        t = (f.get('tag') or {}).get('title') or ''
+        s = t + ' ' + (f.get('name') or '')
+        return 1 if re.search(r'(?i)(?:cover|live|remix|\bver\.?|\bversion|acoustic|demo)', s) else 0
+
+    claimed = set()
+    out = []
+    for rel in orphan_rels:
+        rel = str(rel or '').replace('\\', '/').strip('/')
+        if not rel or not rel.lower().endswith(LYRIC_EXT):
+            out.append({'from': rel, 'status': 'none'})
+            continue
+        cands, full = _orphan_key_scores(rel)
+        best = {}
+        for k, base in cands.items():
+            for f, akeys in idx_avail.get(k, ()):
+                arel = f['rel']
+                if arel in claimed:
+                    continue
+                bonus = 5 if any(ak and ak in full for ak in akeys) else 0
+                sc = base * 10 + bonus
+                if not bonus and base < 3:
+                    # 拆出来的弱 key 必须歌手对得上，避免 "Beautiful Birthday" 配到 "Beautiful"
+                    continue
+                if arel not in best or sc > best[arel][0]:
+                    best[arel] = (sc, f)
+        if best:
+            ranked = sorted(best.values(), key=lambda x: (-x[0], _variant_penalty(x[1]), len(x[1]['rel']), x[1]['rel']))
+            sc, f = ranked[0]
+            claimed.add(f['rel'])
+            t = f.get('tag') or {}
+            to = _dest_for(f['rel'], where if where in ('same', 'root') else 'same', ldir)
+            to_abs = under_root(root_abs, to)
+            out.append({
+                'from': rel, 'status': 'match', 'audio': f['rel'], 'to': to,
+                'title': t.get('title') or os.path.splitext(f.get('name') or '')[0],
+                'artist': t.get('artist') or '', 'dur': t.get('dur') or 0,
+                'alts': len(ranked) - 1,
+                'exists': bool(to_abs) and os.path.exists(to_abs),
+            })
+            continue
+        occupied = any(cands[k] >= 2 for k in cands if k in idx_used)
+        if not occupied:
+            # 空格分隔的「歌名 歌手」弱 key 也看一下：歌手对上已配词歌也算 occupied
+            for k, v in cands.items():
+                if v >= 2 or k not in idx_used:
+                    continue
+                if any(any(ak and ak in full for ak in akeys) for _, akeys in idx_used[k]):
+                    occupied = True
+                    break
+        out.append({'from': rel, 'status': 'occupied' if occupied else 'none'})
+    return out
+
+
+def hide_one(root, rel):
+    """把闲置歌词改成 .lrc.bak，让它不再被当成歌词（不删文件）。"""
+    try:
+        s = norm_rel(rel)
+        _check_lyric(s)
+    except ValueError as e:
+        return {'error': str(e)}
+    sp = under_root(root, s)
+    if not sp or not os.path.isfile(sp):
+        return {'error': '歌词文件不存在'}
+    base = s[:-len(LYRIC_EXT)]
+    n, dst = 0, base + '.lrc.bak'
+    while True:
+        dp = under_root(root, dst)
+        if not dp:
+            return {'error': '路径越界'}
+        if not os.path.exists(dp):
+            break
+        n += 1
+        dst = base + '.lrc.bak%d' % n
+    try:
+        os.replace(sp, dp)
+    except OSError as e:
+        return {'error': '改名失败：%s' % e}
+    return {'ok': True, 'from': s, 'to': dst}
+
+
+def hide_many(root, rels):
+    done, errs = [], []
+    for rel in rels or []:
+        r = hide_one(root, rel)
+        if r.get('ok'):
+            done.append(r)
+        else:
+            errs.append({'from': rel, 'error': r.get('error')})
+    return {'ok': True, 'hidden': done, 'errors': errs}
 
 
 # ---------------------------------------------------------------- 在线接口

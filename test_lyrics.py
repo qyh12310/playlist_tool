@@ -220,6 +220,104 @@ check('/api/lyric_read 读取', j.get('ok') and j['text'] == '[00:01.00]b2', j)
 j = post('/api/lyric_save', {'root': CARD, 'path': '../evil.lrc', 'text': 'x'})
 check('接口层越界写拒绝', 'error' in j, j)
 
+print('闲置歌词 -> 缺词歌曲匹配 / 改后缀隐藏')
+CARD2 = os.path.join(BASE, 'card2')
+
+
+def put2(rel, data=b'fLaC' + b'\x00' * 30):
+    full = os.path.join(CARD2, rel.replace('/', os.sep))
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    if isinstance(data, str):
+        data = data.encode('utf-8')
+    open(full, 'wb').write(data)
+    return full
+
+
+files2 = []
+
+
+def add2(rel, title='', artist='', dur=0):
+    put2(rel)
+    files2.append({'rel': rel, 'dir': rel.rsplit('/', 1)[0], 'name': rel.rsplit('/', 1)[-1],
+                   'ext': '.' + rel.rsplit('.', 1)[-1].lower(), 'size': 34,
+                   'tag': {'title': title, 'artist': artist, 'dur': dur}})
+
+
+add2('AlbumA/01. 夜曲.flac', '夜曲', '周杰伦', 227)
+add2('AlbumA/02. 晴天.flac', '晴天', '周杰伦', 269)
+add2('AlbumA/03. 发如雪.flac', '发如雪', '周杰伦', 299)
+add2('AlbumA/04. 花.flac', '花', 'A', 200)
+add2('AlbumA/05. 邂逅.flac', '邂逅', '花譜', 220)
+add2('AlbumA/06. Beautiful.flac', 'Beautiful', 'JJ', 200)
+add2('AlbumA/07. Beautiful Birthday.flac', 'Beautiful Birthday', 'RAISE', 200)
+add2('AlbumE/01. 星 (Instrumental).flac', '星 (Instrumental)', 'B', 200)
+add2('AlbumF/01. 月光浴.wav', '', '', 200)
+put2('AlbumA/03. 发如雪.lrc', '[00:01.00]keep')          # 已配词，不许抢
+put2('AlbumA/04. 花.lrc', '[00:01.00]flower')
+for rel in ('.downpic/周杰伦 - 夜曲.lrc', '.downpic/晴天.lrc', '.downpic/03. 发如雪.lrc',
+            '.downpic/04. 花.lrc', '.downpic/01. 星.lrc', '.downpic/邂逅 花譜.lrc',
+            '.downpic/Beautiful Birthday.lrc', '.downpic/月光浴.lrc'):
+    put2(rel, '[00:01.00]orphan')
+s2 = L.scan(CARD2, files2)
+orph2 = sorted(o['p'] for o in s2['orphans'])
+check('闲置歌词扫描到 8 个', len(orph2) == 8 and set(s2['matched']) == {'AlbumA/03. 发如雪.flac', 'AlbumA/04. 花.flac'}, orph2)
+pl1 = {x['from']: x for x in L.plan_orphans(CARD2, files2, orph2, s2['matched'], 'same', s2['lyric_dir'])}
+check('歌手 - 歌名 的闲置歌词配到缺词同名歌', pl1['.downpic/周杰伦 - 夜曲.lrc'].get('status') == 'match'
+      and pl1['.downpic/周杰伦 - 夜曲.lrc']['audio'] == 'AlbumA/01. 夜曲.flac'
+      and pl1['.downpic/周杰伦 - 夜曲.lrc']['to'] == 'AlbumA/01. 夜曲.lrc', pl1.get('.downpic/周杰伦 - 夜曲.lrc'))
+check('只写歌名（不带歌手）也能配', pl1['.downpic/晴天.lrc'].get('status') == 'match'
+      and pl1['.downpic/晴天.lrc']['audio'] == 'AlbumA/02. 晴天.flac', pl1.get('.downpic/晴天.lrc'))
+check('对应歌曲已有歌词 → occupied 不覆盖', pl1['.downpic/03. 发如雪.lrc'].get('status') == 'occupied'
+      and pl1['.downpic/04. 花.lrc'].get('status') == 'occupied', pl1.get('.downpic/03. 发如雪.lrc'))
+check('Instrumental 歌不参与匹配 → none', pl1['.downpic/01. 星.lrc'].get('status') == 'none', pl1.get('.downpic/01. 星.lrc'))
+check('歌名 + 空格 歌手（歌手对得上）也能配', pl1['.downpic/邂逅 花譜.lrc'].get('status') == 'match'
+      and pl1['.downpic/邂逅 花譜.lrc']['audio'] == 'AlbumA/05. 邂逅.flac', pl1.get('.downpic/邂逅 花譜.lrc'))
+check('弱 key 不误配：Beautiful Birthday 不配到 Beautiful',
+      pl1['.downpic/Beautiful Birthday.lrc'].get('audio') == 'AlbumA/07. Beautiful Birthday.flac',
+      pl1.get('.downpic/Beautiful Birthday.lrc'))
+check('无标签音频用文件名兜底匹配', pl1['.downpic/月光浴.lrc'].get('status') == 'match'
+      and pl1['.downpic/月光浴.lrc']['audio'] == 'AlbumF/01. 月光浴.wav', pl1.get('.downpic/月光浴.lrc'))
+plr = {x['from']: x for x in L.plan_orphans(CARD2, files2, orph2, s2['matched'], 'root', s2['lyric_dir'])}
+check('根歌词目录目标：用音频文件名（保留序号）', plr['.downpic/周杰伦 - 夜曲.lrc'].get('to') == '.downpic/01. 夜曲.lrc', plr.get('.downpic/周杰伦 - 夜曲.lrc'))
+pl2 = {x['from']: x for x in L.plan_orphans(CARD2, files2, ['.downpic/周杰伦 - 夜曲.lrc', '.downpic/夜曲.lrc'],
+                                            s2['matched'], 'same', s2['lyric_dir'])}
+check('同一缺词歌曲只分给第一条闲置歌词',
+      pl2['.downpic/周杰伦 - 夜曲.lrc']['status'] == 'match' and pl2['.downpic/夜曲.lrc']['status'] != 'match', pl2)
+
+put2('.downpic/hideme.lrc', 'x')
+put2('.downpic/hideme.lrc.bak', 'old')
+h = L.hide_one(CARD2, '.downpic/hideme.lrc')
+check('隐藏改名为 .lrc.bak（已有则顺延）', h.get('ok') and h['to'] == '.downpic/hideme.lrc.bak1', h)
+check('隐藏后不再出现在歌词列表', '.downpic/hideme.lrc' not in L.list_lyrics(CARD2))
+check('隐藏不改文件内容', open(os.path.join(CARD2, '.downpic', 'hideme.lrc.bak1'), encoding='utf-8').read() == 'x')
+
+save_cache(CARD2, files2)
+j = post('/api/lyric_orphan_match', {'root': CARD2, 'orphans': orph2, 'where': 'same',
+                                     'lyric_dir': '.downpic', 'dry_run': True, 'hide_unmatched': True})
+check('/api/lyric_orphan_match 预览', j.get('ok') and len(j.get('items') or []) == 8, j)
+j = post('/api/lyric_orphan_match', {'root': CARD2, 'orphans': orph2, 'where': 'root',
+                                     'lyric_dir': '.downpic', 'hide_unmatched': True})
+check('/api/lyric_orphan_match 执行：移动 5 隐藏 3',
+      j.get('ok') and j.get('moved') == 5 and j.get('hidden') == 3 and not j.get('errors'), j)
+check('执行后歌词落到根歌词目录',
+      os.path.isfile(os.path.join(CARD2, '.downpic', '01. 夜曲.lrc'))
+      and os.path.isfile(os.path.join(CARD2, '.downpic', '02. 晴天.lrc'))
+      and os.path.isfile(os.path.join(CARD2, '.downpic', '05. 邂逅.lrc'))
+      and os.path.isfile(os.path.join(CARD2, '.downpic', '07. Beautiful Birthday.lrc')))
+check('没匹配上的改成 .lrc.bak',
+      os.path.isfile(os.path.join(CARD2, '.downpic', '03. 发如雪.lrc.bak'))
+      and os.path.isfile(os.path.join(CARD2, '.downpic', '01. 星.lrc.bak'))
+      and os.path.isfile(os.path.join(CARD2, '.downpic', '04. 花.lrc.bak')))
+s3 = L.scan(CARD2, files2)
+check('执行后再扫：有词歌曲 2 -> 7、无闲置且未覆盖已有歌词',
+      len(s3['orphans']) == 0 and len(s3['matched']) == 7
+      and open(os.path.join(CARD2, 'AlbumA', '03. 发如雪.lrc'), encoding='utf-8').read() == '[00:01.00]keep',
+      (len(s3['orphans']), len(s3['matched'])))
+put2('.downpic/extra.lrc', 'x')
+j = post('/api/lyric_hide', {'root': CARD2, 'paths': ['.downpic/extra.lrc']})
+check('/api/lyric_hide 隐藏', j.get('ok') and len(j['hidden']) == 1
+      and os.path.isfile(os.path.join(CARD2, '.downpic', 'extra.lrc.bak')), j)
+
 srv.shutdown()
 shutil.rmtree(BASE, ignore_errors=True)
 print('\n通过 %d / 失败 %d' % (ok, fail))

@@ -18,7 +18,7 @@ import unicodedata
 import urllib.parse
 import urllib.request
 
-from config import SKIP_DIRS
+from core import is_junk_file, skip_dir
 
 LYRIC_EXT = '.lrc'
 _UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
@@ -56,14 +56,14 @@ def _check_lyric(rel):
 # ---------------------------------------------------------------- 扫描 & 匹配
 
 def list_lyrics(root):
-    """列出卡上所有 .lrc（rel，'/' 分隔）。跳过系统/回收目录。"""
-    skip = {d.lower() for d in SKIP_DIRS}
+    """列出卡上所有 .lrc（rel，'/' 分隔）。跳过系统/回收目录与 AppleDouble 垃圾。"""
     root = os.path.abspath(root)
     out = []
     for dp, dns, fns in os.walk(root):
-        dns[:] = [x for x in dns if x.lower() not in skip]
+        # dotted=False：根歌词目录 .downpic 是点开头，必须保留
+        dns[:] = [x for x in dns if not skip_dir(x, os.path.basename(dp), dotted=False)]
         for fn in fns:
-            if fn.lower().endswith(LYRIC_EXT):
+            if fn.lower().endswith(LYRIC_EXT) and not is_junk_file(fn):
                 out.append(os.path.relpath(os.path.join(dp, fn), root).replace('\\', '/'))
     return out
 

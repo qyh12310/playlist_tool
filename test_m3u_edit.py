@@ -152,6 +152,70 @@ j10 = post('/api/play', {'root': CARD,
                          'rels': ['AlbumC/gone.wav', '../../../outside.m3u']})
 check('play 越界 / 非音频一律跳过', 'error' in j10 and not j10.get('ok'), j10)
 
+# ---- v1.7.3：页②相对路径语义 / 设备前缀 / UTF-16 / 另存与重写边界 ----
+from m3u import rewrite_one  # noqa: E402
+from core import read_any  # noqa: E402
+
+relp = put('Playlist/rel.m3u', b'..\\AlbumA\\01.wav\r\n..\\AlbumA\\02.wav\r\n')
+
+
+def reset_rel():
+    open(relp, 'wb').write(b'..\\AlbumA\\01.wav\r\n..\\AlbumA\\02.wav\r\n')
+
+
+reset_rel()
+r0 = rewrite_one(relp, CARD, 'relative', 'A:', '\\', 'utf-8', backup=False)
+check('相对→相对：正确的相对路径保持不变', r0['changed'] == 0 and r0['written'] is False, r0)
+reset_rel()
+r1 = rewrite_one(relp, CARD, 'device', 'A:', '\\', 'utf-8', backup=False)
+check('相对→设备：按 m3u 所在目录解析（不再多出 ..）',
+      r1['after'] == ['A:\\AlbumA\\01.wav', 'A:\\AlbumA\\02.wav'], r1['after'])
+reset_rel()
+r2 = rewrite_one(relp, CARD, 'local', 'A:', '\\', 'utf-8', backup=False)
+drv = os.path.splitdrive(CARD)[0]
+check('相对→本机：同样按 m3u 所在目录解析',
+      r2['after'] == [drv + '\\AlbumA\\01.wav', drv + '\\AlbumA\\02.wav'], r2['after'])
+put('Playlist/local.flac')
+here = put('Playlist/here.m3u', b'local.flac\r\n')
+r3 = rewrite_one(here, CARD, 'device', 'A:', '\\', 'utf-8', backup=False)
+check('同目录相对行不被当成卡根相对', r3['after'] == ['A:\\Playlist\\local.flac'], r3['after'])
+
+devp = put('DevList.m3u', 'TF1:\\AlbumA\\01.wav\r\n/mnt/mmc/AlbumA/02.wav\r\n'.encode('utf-8'))
+pd = parse_m3u(devp, CARD)
+check('TF1: 与 /mnt/mmc 前缀被识别',
+      [e['rel'] for e in pd['entries']] == ['AlbumA/01.wav', 'AlbumA/02.wav'], pd['entries'])
+rd = rewrite_one(devp, CARD, 'device', 'A:', '\\', 'utf-8', backup=False)
+check('设备前缀统一重写成 A:', rd['after'] == ['A:\\AlbumA\\01.wav', 'A:\\AlbumA\\02.wav'], rd['after'])
+
+u16 = put('U16LE.m3u', 'A:\\AlbumA\\01.wav\r\n'.encode('utf-16'))
+lines, enc = read_any(u16)
+check('UTF-16LE（带 BOM）识别', enc == 'utf-16' and lines == ['A:\\AlbumA\\01.wav'], (enc, lines))
+u16b = put('U16BE.m3u', b'\xfe\xff' + 'A:\\AlbumA\\01.wav\r\n'.encode('utf-16-be'))
+check('UTF-16BE（带 BOM）识别', read_any(u16b)[0] == ['A:\\AlbumA\\01.wav'], read_any(u16b))
+pu = parse_m3u(u16, CARD)
+check('UTF-16 m3u 照常解析', pu['count'] == 1 and pu['entries'][0]['rel'] == 'AlbumA/01.wav', pu)
+
+jn = post('/api/save', {'root': CARD, 'rels': ['AlbumA/01.wav'], 'out_dir': '',
+                        'name': '..\\..\\pwned', 'mode': 'device'})
+check('另存文件名带 .. 被拒', 'error' in jn, jn)
+check('卡外没被写出文件',
+      not os.path.exists(os.path.abspath(os.path.join(CARD, '..', '..', 'pwned.m3u'))))
+jn2 = post('/api/save', {'root': CARD, 'rels': ['AlbumA/01.wav'], 'out_dir': '',
+                         'name': 'a/b', 'mode': 'device'})
+check('另存文件名带分隔符被拒', 'error' in jn2, jn2)
+jn3 = post('/api/save', {'root': CARD, 'rels': ['AlbumA/01.wav'],
+                         'out_dir': '..\\..\\x', 'name': 'ok', 'mode': 'device'})
+check('相对输出目录指向卡外被拒', 'error' in jn3, jn3)
+
+out2 = os.path.join(BASE, 'outside2.m3u')
+open(out2, 'w', encoding='utf-8', newline='').write('A:\\x.wav\r\n')
+jr = post('/api/rewrite', {'paths': [out2], 'card_root': CARD, 'mode': 'device'})
+check('重写卡外列表被拒', jr['results'][0].get('error'), jr)
+check('卡外文件未被动', open(out2, encoding='utf-8', newline='').read() == 'A:\\x.wav\r\n')
+jr2 = post('/api/rewrite', {'paths': [m3u_path], 'card_root': CARD,
+                            'mode': 'device', 'dry_run': True})
+check('卡内列表照常可重写', 'error' not in jr2['results'][0], jr2)
+
 srv.shutdown()
 try:
     os.remove(cache_file(CARD))

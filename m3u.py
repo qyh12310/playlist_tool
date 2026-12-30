@@ -1,17 +1,59 @@
 # -*- coding: utf-8 -*-
 """m3u 相关：查找卡上的列表、生成、编码与换行、盘符批量重写。"""
 import os
+import re
 
-from config import DRIVE_RE, SKIP_DIRS
-from core import norm_sep, read_any, write_text
+from core import is_junk_file, norm_sep, read_any, skip_dir, write_text
 
-def find_m3u(root, limit=4000):
+# 设备路径前缀：Windows 盘符 A:–Z:、山灵固件的 TF1:（m1s NOTES §18.4）。
+# Linux 挂载点 /mnt/mmc（M1s 的 TF 卡挂载点）单独按前缀剥。
+DEVICE_RE = re.compile(r'^(?:[A-Za-z]:|TF\d+:)[\\/]')
+MMC_PREFIX = '/mnt/mmc/'
+M3U_LIMIT = 4000
+
+
+def _abs_to_rel(s):
+    """设备/挂载点写法 → 相对卡根；不是这类写法返回 None。"""
+    m = DEVICE_RE.match(s)
+    if m:
+        return s[m.end():].replace('\\', '/')
+    if s.startswith(MMC_PREFIX):
+        return s[len(MMC_PREFIX):].replace('\\', '/')
+    return None
+
+
+def _line_tail(s, m3u_dir, card_root):
+    """m3u 的一行路径 → 相对卡根的 tail；None = 原样保留（UNC / 卡外 / 无法解析）。
+    相对路径按 **m3u 所在目录** 解析（标准 m3u 语义，与 parse_m3u 一致）——
+    v1.7.3 之前 rewrite 把它当相对卡根，子目录里的相对路径列表会被静默改坏。"""
+    if s.startswith('\\\\'):
+        return None
+    tail = _abs_to_rel(s)
+    if tail is not None:
+        return tail.replace('\\', '/')
+    if os.path.isabs(s):
+        return s.lstrip('\\/').replace('\\', '/')   # /music/x.flac 按卡根算（与 parse_m3u 一致）
+    if not card_root:
+        return None
+    full = os.path.normpath(os.path.join(m3u_dir, s.replace('/', os.sep)))
+    try:
+        rel = os.path.relpath(full, os.path.abspath(card_root))
+    except ValueError:
+        return None
+    if rel.startswith('..'):
+        return None                                  # 指向卡外，重写不了，原样保留
+    return rel.replace('\\', '/')
+
+
+def find_m3u(root, limit=M3U_LIMIT):
     root = os.path.abspath(root)
     found = []
     for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
         dirnames[:] = [d for d in dirnames
-                       if d.lower() not in SKIP_DIRS and not d.startswith('.')]
+                       if not skip_dir(d, os.path.basename(dirpath))]
         for fn in filenames:
+            if is_junk_file(fn):
+                continue
             if os.path.splitext(fn)[1].lower() in ('.m3u', '.m3u8'):
                 full = os.path.join(dirpath, fn)
                 try:
@@ -82,12 +124,10 @@ def parse_m3u(path, card_root):
         if s.startswith('\\\\'):
             unresolved.append(s)
             continue
-        m = DRIVE_RE.match(s)
-        if m:
-            rel = s[m.end():].replace('\\', '/')
-        elif os.path.isabs(s):
+        rel = _abs_to_rel(s)
+        if rel is None and os.path.isabs(s):
             rel = s.lstrip('\\/').replace('\\', '/')      # /music/x.flac 按卡根算
-        else:
+        elif rel is None:
             full = os.path.normpath(os.path.join(m3u_dir, s.replace('/', os.sep)))
             try:
                 rel = os.path.relpath(full, root).replace(os.sep, '/')
@@ -118,15 +158,10 @@ def rewrite_one(path, card_root, mode, prefix, sep, encoding, backup=True):
         if not s.strip() or s.lstrip().startswith('#'):
             out.append(s)
             continue
-        m = DRIVE_RE.match(s)
-        if m:
-            tail = s[m.end():]
-        elif s.startswith('\\\\'):
-            out.append(s)          # UNC 路径不动
+        tail = _line_tail(s, m3u_dir, card_root)
+        if tail is None:                # UNC / 卡外 / 无法解析：原样保留
+            out.append(s)
             continue
-        else:
-            tail = s.lstrip('\\/')  # 本来就是相对路径
-        tail = tail.replace('\\', '/')
         if mode == 'device':
             new = prefix.rstrip('\\/') + sep + tail.replace('/', sep)
         elif mode == 'local':
@@ -163,12 +198,10 @@ def rewrite_one_preview(path, lines, card_root, mode, prefix, sep):
         if not s.strip() or s.lstrip().startswith('#'):
             out.append(s)
             continue
-        m = DRIVE_RE.match(s)
-        tail = s[m.end():] if m else s.lstrip('\\/')
-        if s.startswith('\\\\'):
+        tail = _line_tail(s, m3u_dir, card_root)
+        if tail is None:
             out.append(s)
             continue
-        tail = tail.replace('\\', '/')
         if mode == 'device':
             new = prefix.rstrip('\\/') + sep + tail.replace('/', sep)
         elif mode == 'local':

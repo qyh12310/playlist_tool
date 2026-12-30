@@ -6,11 +6,48 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 
-from config import CACHE_DIR, TAG_VER
+from config import CACHE_DIR, SKIP_DIRS, TAG_VER
 
 _NUM_RE = re.compile(r'(\d+)')
+
+# 索引缓存的读-改-写必须全程持这把锁：后台重读标签要跑几分钟，期间用户可能
+# 清理查重/移动文件，两个「载入→改→落盘」交错就会互相覆盖（移走的条目被复活）。
+# RLock：move_dirs 这类持锁函数内部还会调 _index_drop / save_cache。
+CACHE_LOCK = threading.RLock()
+
+
+def locked_cache(fn):
+    """装饰器：整个函数的缓存/清单读-改-写持全局锁串行化。
+    用装饰器而不是函数体内 with：这几个函数体太长，整体缩进容易改错。"""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        with CACHE_LOCK:
+            return fn(*a, **kw)
+    return wrapper
+
+
+def is_junk_file(name):
+    """macOS AppleDouble（._xxx）与系统缓存文件，不是真实内容。
+    ._x.flac 会命中扩展名白名单被当成音频索引（固件解析 m3u 时也专门去 ._，
+    见 m1s NOTES §18.4），扫描/清理/歌词枚举都要挡掉。"""
+    return name.startswith('._') or name.lower() in ('thumbs.db', 'desktop.ini')
+
+
+def skip_dir(name, parent='', dotted=True):
+    """扫描/清理共用的目录排除。parent 用来识别 Android/data 这种嵌套路径——
+    单看目录名 data 太普通，不能一律跳。dotted=False 给歌词枚举用：
+    山灵的根歌词目录 .downpic 就是点开头，不能按点目录一律跳过。"""
+    low = name.lower()
+    if low in SKIP_DIRS or (dotted and name.startswith('.')):
+        return True
+    if low == 'data' and parent.lower() == 'android':
+        return True
+    return False
 
 # ---------------------------------------------------------------- 基础工具
 def natural_key(s):
@@ -150,6 +187,14 @@ def write_text(path, lines, encoding, crlf=True):
 def read_any(path):
     """读取 m3u 文本，自动识别编码，返回 (行列表, 编码)"""
     raw = open(path, 'rb').read()
+    # UTF-16 必须先看 BOM：它的字节流几乎总能被 gb18030「成功」解成乱码，
+    # 落到下面的轮询就永远轮不到 utf-16（固件读 m3u 也是先认 UTF-16LE/BE，
+    # 见 m1s NOTES §18.4）
+    if raw[:2] in (b'\xff\xfe', b'\xfe\xff'):
+        try:
+            return raw.decode('utf-16').splitlines(), 'utf-16'
+        except UnicodeDecodeError:
+            pass
     for enc in ('utf-8-sig', 'utf-8', 'gb18030', 'cp932'):
         try:
             return raw.decode(enc).splitlines(), ('utf-8' if enc == 'utf-8-sig' else enc)

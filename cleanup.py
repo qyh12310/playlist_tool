@@ -8,7 +8,7 @@ import time
 from collections import Counter
 
 from config import AUDIO_EXTS, LYRIC_EXTS, PLAYLIST_EXTS, SKIP_DIRS
-from core import load_cache, save_cache
+from core import is_junk_file, load_cache, locked_cache, save_cache, skip_dir
 
 TRASH_DIR = '_empty_trash'
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -96,7 +96,7 @@ def find_empty_dirs(root, opts=None, limit=4000):
         for e in entries:
             try:
                 if e.is_dir(follow_symlinks=False):
-                    if e.name.lower() in SKIP_DIRS or e.name.startswith('.'):
+                    if skip_dir(e.name, os.path.basename(d)):
                         continue
                     sub_audio, n, s, k = walk(e.path, depth + 1)
                     if sub_audio:
@@ -105,6 +105,8 @@ def find_empty_dirs(root, opts=None, limit=4000):
                     size += s
                     kinds.update(k)
                 else:
+                    if is_junk_file(e.name):
+                        continue        # AppleDouble/系统缓存不算内容，._x.flac 也不是音频
                     ext = os.path.splitext(e.name)[1].lower()
                     nfiles += 1
                     try:
@@ -226,6 +228,7 @@ def _prune_empty_parents(base, start):
     return removed
 
 
+@locked_cache
 def _index_drop(base, rels):
     """从索引里去掉这些目录下的条目（正常情况本来就没有，防手工放进去的音轨）"""
     c = load_cache(base)
@@ -239,8 +242,14 @@ def _index_drop(base, rels):
     return 0
 
 
+@locked_cache
 def move_dirs(root, rels, dest=TRASH_DIR):
     base = os.path.abspath(root)
+    # dest 与 rels 一样必须是卡内相对路径：.. 能把目录搬出卡（与 dupes.move_dupes 同校验）
+    dest = str(dest or TRASH_DIR).replace('\\', '/').strip('/')
+    if not dest or '..' in dest.split('/') or ':' in dest.split('/')[0]:
+        return {'moved': [], 'errors': [{'rel': '', 'err': '目标目录非法'}],
+                'dest': TRASH_DIR, 'pruned': []}
     moved, errs, pruned = [], [], []
     man = _load_manifest(root)
     for rel in rels or []:
@@ -317,20 +326,31 @@ def trash_stat(root):
             'dir': TRASH_DIR, 'items': items}
 
 
+@locked_cache
 def restore_dirs(root, dests=None):
     base = os.path.abspath(root)
+    rd_norm = os.path.normcase(os.path.join(base, TRASH_DIR)).rstrip(os.sep) + os.sep
     man = _load_manifest(root)
     by_dest = {m.get('dest'): m for m in man if m.get('dest')}
     todo = [d for d in (dests or []) if d] or [i['dest'] for i in trash_items(root)]
     restored, conflicts, missing, done = [], [], [], set()
     for dest in todo:
-        src = os.path.join(base, dest.replace('/', os.sep))
+        dest = str(dest).replace('\\', '/').strip('/')
+        src = os.path.normpath(os.path.join(base, dest.replace('/', os.sep)))
+        # 与 purge 同一套边界：只认回收区内的路径，防 .. 借恢复之名搬卡外目录
+        if not dest.startswith(TRASH_DIR + '/') \
+                or not os.path.normcase(src).startswith(rd_norm):
+            conflicts.append({'dest': dest, 'err': '不在回收区'})
+            continue
         if not os.path.isdir(src):
             missing.append(dest)
             continue
         rel = (by_dest.get(dest) or {}).get('rel')
         if not rel:
             conflicts.append({'dest': dest, 'err': '没有原路径记录，无法自动恢复（手工拖入的）'})
+            continue
+        if '..' in rel.replace('\\', '/').split('/') or ':' in rel.split('/')[0]:
+            conflicts.append({'dest': dest, 'rel': rel, 'err': '原路径记录非法，未恢复'})
             continue
         target = os.path.join(base, rel.replace('/', os.sep))
         if os.path.exists(target):
@@ -387,6 +407,7 @@ def _clean_trash_dirs(base, rd, keep=()):
     return stuck
 
 
+@locked_cache
 def purge_dirs(root, dests):
     """彻底删除回收区里的目录（整棵树，不可恢复）"""
     base = os.path.abspath(root)

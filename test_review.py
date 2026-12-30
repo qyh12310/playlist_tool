@@ -131,6 +131,21 @@ bad = purge_dupes(CARD, ['../evil.wav', '_dupes_review/../../evil.wav',
 check('越界路径被拒', len(bad['purged']) == 0 and len(bad['errors']) == 3, bad)
 check('evil.wav 仍在', os.path.exists(os.path.join(CARD, 'evil.wav')))
 
+# 7) v1.7.3：移动/恢复的路径边界（.. 与非法 dest 一律拒绝）
+outside = os.path.join(BASE, 'outside.wav')
+wav(outside, 'Outside', 'Z', 'Z', 5)
+r = move_dupes(CARD, ['../outside.wav'])
+check('move 的 .. rel 被拒', not r['moved'] and r['errors'], r)
+check('卡外文件未被搬动', os.path.isfile(outside))
+r = move_dupes(CARD, ['B/01 Test Song.wav'], dest='../evil')
+check('move 的 .. dest 被拒', not r['moved'] and r['errors'], r)
+r = move_dupes(CARD, ['B/01 Test Song.wav'], dest='elsewhere')
+check('move 的非复核区 dest 被拒', not r['moved'] and r['errors'], r)
+check('源文件未被动', os.path.isfile(os.path.join(CARD, 'B', '01 Test Song.wav')))
+r = restore_dupes(CARD, ['../outside.wav'])
+check('restore 的越界 dest 被拒', not r['restored'] and r['conflicts'], r)
+check('卡外文件仍在', os.path.isfile(outside))
+
 # 清理
 try:
     os.remove(cache_file(CARD))

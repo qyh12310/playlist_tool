@@ -94,6 +94,26 @@ check('超限时不许改索引', r2.get('removed') in (0, None), r2.get('remove
 c2 = json.load(open(cache_file(CARD), encoding='utf-8'))
 check('缓存仍是 18 条（没被清空）', len(c2['files']) == 18, len(c2['files']))
 
+# ③ v1.7.3：后台重读标签按当前缓存增量应用，不复活任务期间被移走的条目
+from indexer import _apply_tag_updates  # noqa: E402
+from config import TAG_VER  # noqa: E402
+c_now = json.load(open(cache_file(CARD), encoding='utf-8'))
+have = [f['rel'] for f in c_now['files']]
+updates = {('disc1/%02d track.wav' % (i + 1)): {'title': 'NEW%d' % i} for i in range(20)}
+_apply_tag_updates(CARD, updates, merge=False, tagver=TAG_VER)
+c3 = json.load(open(cache_file(CARD), encoding='utf-8'))
+check('retag 不复活已删除的条目', len(c3['files']) == len(have), len(c3['files']))
+check('现存条目的标签被整体替换',
+      all((f.get('tag') or {}).get('title', '').startswith('NEW') for f in c3['files']), c3['files'][:2])
+check('tagver 标到当前', c3['tagver'] == TAG_VER, c3['tagver'])
+one = c3['files'][0]['rel']
+_apply_tag_updates(CARD, {one: {'artist': 'Z'}}, merge=True)
+c4 = json.load(open(cache_file(CARD), encoding='utf-8'))
+f0 = [f for f in c4['files'] if f['rel'] == one][0]
+check('补全模式保留原有 title', (f0.get('tag') or {}).get('title', '').startswith('NEW'), f0)
+check('补全模式补上新 artist', (f0.get('tag') or {}).get('artist') == 'Z', f0)
+check('补全不动 tagver', c4['tagver'] == TAG_VER, c4['tagver'])
+
 srv.shutdown()
 try:
     os.remove(cache_file(CARD))

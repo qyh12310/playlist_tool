@@ -7,7 +7,7 @@ import shutil
 import time
 
 from config import AUDIO_EXTS
-from core import _sort_files, load_cache, save_cache
+from core import CACHE_LOCK, _sort_files, is_junk_file, load_cache, locked_cache, save_cache
 from tags import read_tags
 
 # ================= 重复曲目检测 =================
@@ -422,48 +422,71 @@ def _review_files(root):
     out = []
     for dp, dn, fn in os.walk(rd):
         for f in fn:
-            if f == '_manifest.json' or os.path.splitext(f)[1].lower() not in AUDIO_EXTS:
+            if f == '_manifest.json' or is_junk_file(f) \
+                    or os.path.splitext(f)[1].lower() not in AUDIO_EXTS:
                 continue
             full = os.path.join(dp, f)
             out.append(os.path.relpath(full, base).replace(os.sep, '/'))
     return out
 
 
+def _safe_rel(s):
+    """卡内相对路径才算合法：.. 能跳出卡根，带盘符的绝对路径也不收。
+    移动/删除类接口动的是真实文件，必须和 cleanup.move_dirs 同一套校验。"""
+    s = str(s or '').replace('\\', '/').strip('/')
+    if not s or '..' in s.split('/') or ':' in s.split('/')[0]:
+        return None
+    return s
+
+
 def move_dupes(root, rels, dest=REVIEW_DIR):
     base = os.path.abspath(root)
+    # dest 必须是卡内相对路径、且就在复核区里：清单/恢复/彻底删除都按
+    # _dupes_review 前缀认，搬到别处就找不回来了；非法 dest 直接报错，不静默回退
+    dest = str(dest or REVIEW_DIR).replace('\\', '/').strip('/')
+    if _safe_rel(dest) is None or not (dest == REVIEW_DIR
+                                       or dest.startswith(REVIEW_DIR + '/')):
+        return {'moved': [], 'errors': [{'rel': '', 'err': '目标目录必须是卡内的 _dupes_review'}],
+                'dest': REVIEW_DIR}
     moved, errs = [], []
-    man = _load_manifest(root)
-    c = load_cache(root)
-    # 顺手把标签抄进清单：文件移走后索引里就没有它了，复核区界面得靠这份快照显示曲名
-    tag_of = {f['rel']: f.get('tag') for f in (c['files'] if c else [])}
-    for rel in rels or []:
-        src = os.path.join(base, rel.replace('/', os.sep))
-        if not os.path.isfile(src):
-            errs.append({'rel': rel, 'err': '文件不存在'})
-            continue
-        dst = os.path.join(base, dest, rel.replace('/', os.sep))
-        stem, ext = os.path.splitext(dst)
-        n = 1
-        while os.path.exists(dst):
-            dst = '%s(%d)%s' % (stem, n, ext)
-            n += 1
-        try:
-            size = os.path.getsize(src)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.move(src, dst)
-            moved.append(rel)
-            man.append({'rel': rel,
-                        'dest': os.path.relpath(dst, base).replace(os.sep, '/'),
-                        'size': size, 'ts': int(time.time()),
-                        'tag': tag_of.get(rel) or None})
-        except OSError as e:
-            errs.append({'rel': rel, 'err': str(e)})
-    if moved:
-        _save_manifest(root, man)
-        if c:
-            gone = set(moved)
-            c['files'] = [f for f in c['files'] if f['rel'] not in gone]
-            save_cache(root, c['files'], bad=c.get('bad', 0))
+    with CACHE_LOCK:
+        man = _load_manifest(root)
+        c = load_cache(root)
+        # 顺手把标签抄进清单：文件移走后索引里就没有它了，复核区界面得靠这份快照显示曲名
+        tag_of = {f['rel']: f.get('tag') for f in (c['files'] if c else [])}
+        for rel in rels or []:
+            safe = _safe_rel(rel)
+            if safe is None:
+                errs.append({'rel': str(rel), 'err': '路径非法（只接受卡内相对路径）'})
+                continue
+            rel = safe
+            src = os.path.join(base, rel.replace('/', os.sep))
+            if not os.path.isfile(src):
+                errs.append({'rel': rel, 'err': '文件不存在'})
+                continue
+            dst = os.path.join(base, dest, rel.replace('/', os.sep))
+            stem, ext = os.path.splitext(dst)
+            n = 1
+            while os.path.exists(dst):
+                dst = '%s(%d)%s' % (stem, n, ext)
+                n += 1
+            try:
+                size = os.path.getsize(src)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.move(src, dst)
+                moved.append(rel)
+                man.append({'rel': rel,
+                            'dest': os.path.relpath(dst, base).replace(os.sep, '/'),
+                            'size': size, 'ts': int(time.time()),
+                            'tag': tag_of.get(rel) or None})
+            except OSError as e:
+                errs.append({'rel': rel, 'err': str(e)})
+        if moved:
+            _save_manifest(root, man)
+            if c:
+                gone = set(moved)
+                c['files'] = [f for f in c['files'] if f['rel'] not in gone]
+                save_cache(root, c['files'], bad=c.get('bad', 0))
     return {'moved': moved, 'errors': errs, 'dest': dest}
 
 
@@ -536,6 +559,7 @@ def review_stat(root):
             'dir': REVIEW_DIR, 'items': items}
 
 
+@locked_cache
 def purge_dupes(root, dests):
     """彻底删除复核区里的文件（不可恢复）：同时删索引条目、清单项与空目录"""
     base = os.path.abspath(root)
@@ -601,22 +625,33 @@ def purge_dupes(root, dests):
             'left': len(_review_files(root))}
 
 
+@locked_cache
 def restore_dupes(root, dests=None):
     """把复核区里的文件按原路径搬回去；目标已存在则不覆盖，列为冲突"""
     base = os.path.abspath(root)
+    rd_norm = os.path.normcase(os.path.join(base, REVIEW_DIR)).rstrip(os.sep) + os.sep
     man = _load_manifest(root)
     by_dest = {m.get('dest'): m for m in man if m.get('dest')}
     todo = [d for d in (dests or []) if d] or _review_files(root)
     restored, conflicts, missing = [], [], []
     done_dest = set()
     for dest in todo:
-        src = os.path.join(base, dest.replace('/', os.sep))
+        dest = str(dest).replace('\\', '/').strip('/')
+        src = os.path.normpath(os.path.join(base, dest.replace('/', os.sep)))
+        # 与 purge 同一套边界：只认复核区内的路径，防 .. 借恢复之名搬卡外文件
+        if not dest.startswith(REVIEW_DIR + '/') \
+                or not os.path.normcase(src).startswith(rd_norm):
+            conflicts.append({'dest': dest, 'rel': '', 'err': '不在复核区'})
+            continue
         if not os.path.isfile(src):
             missing.append(dest)
             continue
         rel = (by_dest.get(dest) or {}).get('rel')
         if not rel:
             rel = dest[len(REVIEW_DIR) + 1:] if dest.startswith(REVIEW_DIR + '/') else dest
+        if _safe_rel(rel) is None:
+            conflicts.append({'dest': dest, 'rel': rel, 'err': '原路径记录非法，未恢复'})
+            continue
         target = os.path.join(base, rel.replace('/', os.sep))
         if os.path.exists(target):
             conflicts.append({'dest': dest, 'rel': rel, 'err': '原位置已有文件，未覆盖'})

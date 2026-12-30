@@ -19,8 +19,9 @@ from dupes import (DUP_OPTS_DEFAULT, _dnorm, _dup_parts, find_duplicates,
 from indexer import (JOBS, _job_new, _repair_worker, _retag_worker, _scan_worker,
                      _verify_worker)
 import lyrics as lyriclib
-from m3u import (build_lines, find_m3u, missing_rels, norm_sep, parse_m3u,
-                 read_any, rewrite_one, rewrite_one_preview, write_text)
+from m3u import (M3U_LIMIT, build_lines, find_m3u, missing_rels, norm_sep,
+                 parse_m3u, read_any, rewrite_one, rewrite_one_preview,
+                 write_text)
 from webui import HTML
 
 # ---------------------------------------------------------------- m3u 失效项找替代
@@ -159,7 +160,34 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj, ensure_ascii=False))
 
+    def _local_only(self):
+        """只服务本机页面。监听 127.0.0.1 挡不住两类 drive-by 攻击，必须再验：
+        ① DNS rebinding：恶意域名解析到 127.0.0.1 后，浏览器会带着它的 Host 来，
+           所以 Host 必须是本机地址 + 本服务实际端口；
+        ② 跨站简单请求：text/plain 的 POST 不触发 CORS 预检，能直接打到本服务
+           （实测可驱动 /api/dupes_move 移文件）。强制 application/json 后，
+           跨站 fetch 发这个类型会先预检，我们没有 CORS 头，预检失败即被浏览器拦下。
+        Origin/Referer 出现时必须是本服务自己的源；都不带（curl 之类）则放行。"""
+        port = self.server.server_address[1]
+        host = (self.headers.get('Host') or '').lower()
+        if host not in ('127.0.0.1:%d' % port, 'localhost:%d' % port,
+                        '127.0.0.1', 'localhost', '[::1]:%d' % port, '::1'):
+            return False
+        for h in ('Origin', 'Referer'):
+            v = self.headers.get(h)
+            if not v:
+                continue
+            u = urlparse(v)
+            if u.hostname not in ('127.0.0.1', 'localhost', '::1'):
+                return False
+            if u.port not in (None, port):
+                return False
+        return True
+
     def do_GET(self):
+        if not self._local_only():
+            self._send(403, 'forbidden', 'text/plain; charset=utf-8')
+            return
         path = urlparse(self.path).path
         if path in ('/', '/index.html'):
             self._send(200, HTML.replace('__VER__', APP_VERSION), 'text/html; charset=utf-8')
@@ -169,6 +197,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, 'not found', 'text/plain; charset=utf-8')
 
     def do_POST(self):
+        if not self._local_only():
+            self._json({'error': '只接受本机请求'}, 403)
+            return
+        ctype = (self.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+        if ctype != 'application/json':
+            self._json({'error': '只接受 application/json'}, 403)
+            return
         try:
             length = int(self.headers.get('Content-Length') or 0)
             data = json.loads(self.rfile.read(length).decode('utf-8') or '{}')
@@ -344,7 +379,8 @@ class Handler(BaseHTTPRequestHandler):
             if not os.path.isdir(root):
                 return {'error': '目录不存在：%s' % root}
             items = find_m3u(root)
-            return {'items': items, 'count': len(items)}
+            return {'items': items, 'count': len(items),
+                    'truncated': len(items) >= M3U_LIMIT}
 
         if path == '/api/save':
             root = os.path.abspath(d.get('root') or '')
@@ -365,12 +401,19 @@ class Handler(BaseHTTPRequestHandler):
                 out_dir = d.get('out_dir') or ''
                 out_dir = os.path.normpath(out_dir if out_dir else root)
                 if not os.path.isabs(out_dir):
+                    # 相对输出目录不许指向卡外（自定义绝对路径是「保存到自定义」功能，放行）
+                    if '..' in out_dir.replace('\\', '/').split('/'):
+                        return {'error': '输出目录不能指向卡外'}
                     out_dir = os.path.join(root, out_dir)
-                os.makedirs(out_dir, exist_ok=True)
                 name = (d.get('name') or 'Playlist1').strip()
+                # name 必须是纯文件名：带分隔符或 .. 能写出卡外（覆盖分支有卡内
+                # 校验，另存分支没有，v1.7.3 前实测 name='..\\..\\x' 可越界写盘）
+                if not name or re.search(r'[\\/:*?"<>|]', name) or not name.rstrip('. '):
+                    return {'error': '文件名只能是纯文件名，不能带路径分隔符'}
                 ext = d.get('ext') or '.m3u'
                 if not name.lower().endswith(('.m3u', '.m3u8')):
                     name += ext
+                os.makedirs(out_dir, exist_ok=True)
                 target = os.path.join(out_dir, name)
             lines, warns = build_lines(
                 rels, root, out_dir, d.get('mode', 'device'), d.get('prefix', 'A:'),
@@ -439,9 +482,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/rewrite':
             paths = d.get('paths') or []
             card_root = d.get('card_root') or ''
+            if not os.path.isdir(card_root):
+                return {'error': '卡根目录无效'}
+            crn = os.path.normcase(os.path.abspath(card_root)).rstrip(os.sep) + os.sep
             dry = bool(d.get('dry_run'))
             results = []
             for p in paths:
+                # 只重写当前卡上的列表：这个接口会写文件，路径不限卡内就等于
+                # 给了一个「改写任意文本文件」的口子（与 /api/save 覆盖分支同口径）
+                if not os.path.normcase(os.path.abspath(p)).startswith(crn):
+                    results.append({'path': p, 'error': '只能重写当前卡上的列表'})
+                    continue
                 if not os.path.isfile(p):
                     results.append({'path': p, 'error': '文件不存在'})
                     continue

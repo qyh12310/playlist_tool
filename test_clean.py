@@ -71,6 +71,17 @@ put(os.path.join(CARD, '混装', 'cover.jpg'))
 put(os.path.join(CARD, '混装', 'bk.zip'), b'x' * 2048)
 # 只有视频的目录：.mp4 在 AUDIO_EXTS 里，应当当作「有内容」不列（宁漏不误）
 put(os.path.join(CARD, '只有视频', 'live.mp4'), b'x' * 2048)
+# v1.7.3：固件白名单补齐的格式（.dts/.mp2/.ac3/.iso）也算「有内容」
+put(os.path.join(CARD, 'DTS专辑', 't.dts'), b'x' * 64)
+put(os.path.join(CARD, 'MP2专辑', 't.mp2'), b'x' * 64)
+put(os.path.join(CARD, 'AC3专辑', 't.ac3'), b'x' * 64)
+put(os.path.join(CARD, 'ISO专辑', 't.iso'), b'x' * 64)
+# AppleDouble 垃圾不算内容：只有 ._ 文件的目录应当被列为真空
+put(os.path.join(CARD, '只有垃圾', '._fake.flac'), b'x' * 64)
+put(os.path.join(CARD, '只有垃圾', '._fake.lrc'), b'x' * 64)
+# 系统目录整个跳过：不扫描也不列为候选
+put(os.path.join(CARD, 'lost+found', 'x.wav'), b'x' * 64)
+put(os.path.join(CARD, 'Android', 'data', 'com.x', 'y.wav'), b'x' * 64)
 # 连锁：Z 里只有空的 w，移动 w 后 Z 应变空
 os.makedirs(os.path.join(CARD, 'Z', 'w'))
 # 不该被列：回收区、查重复核区
@@ -96,12 +107,25 @@ check('只剩封面文档的被列出', '专辑B' in rels, rels)
 check('只列最外层（不列 专辑C/sub）', '专辑C' in rels and not any(x.startswith('专辑C/') for x in rels), rels)
 check('真空目录被列出', '空壳' in rels, rels)
 check('只有视频的目录不列', '只有视频' not in rels, rels)
+check('固件白名单新格式算内容（dts/mp2/ac3/iso）',
+      not any(x in rels for x in ('DTS专辑', 'MP2专辑', 'AC3专辑', 'ISO专辑')), rels)
+check('lost+found / Android 不列为候选',
+      'lost+found' not in rels and 'Android' not in rels, rels)
+check('AppleDouble 不被索引成音频', not any(f['name'].startswith('._') for f in files),
+      [f['rel'] for f in files if f['name'].startswith('._')])
+check('lost+found / Android 不被扫描',
+      not any(f['rel'].startswith(('lost+found/', 'Android/')) for f in files))
+check('新格式被扫描进索引',
+      sum(1 for f in files if f['ext'] in ('dts', 'mp2', 'ac3', 'iso')) == 4,
+      [f['rel'] for f in files])
 check('回收区/测试区/复核区被跳过',
       not any(x.startswith((TRASH_DIR, '_m3utest', '_dupes_review')) for x in rels), rels)
 by = {i['rel']: i for i in r['items']}
 check('分类 media', by.get('专辑B', {}).get('cls') == 'media', by.get('专辑B'))
 check('分类 empty', by.get('专辑C', {}).get('cls') == 'empty', by.get('专辑C'))
 check('分类 other', by.get('混装', {}).get('cls') == 'other', by.get('混装'))
+check('只有 AppleDouble 垃圾的目录列为真空',
+      by.get('只有垃圾', {}).get('cls') == 'empty', by.get('只有垃圾'))
 check('描述写清剩什么', '图片' in by.get('专辑B', {}).get('desc', ''), by.get('专辑B'))
 
 # 歌词 / 播放列表目录：默认排除
@@ -172,6 +196,14 @@ check('keep.jpg 还在', os.path.exists(os.path.join(CARD, 'keep.jpg')))
 r2 = find_empty_dirs(CARD)
 check('恢复的目录重新成为候选', '专辑B' in [i['rel'] for i in r2['items']],
       [i['rel'] for i in r2['items']])
+
+# v1.7.3：move/restore 的 dest 边界
+os.makedirs(os.path.join(CARD, '空壳2'))
+bad2 = move_dirs(CARD, ['空壳2'], dest='../evil')
+check('move_dirs 的 .. dest 被拒', not bad2['moved'] and bad2['errors'], bad2)
+check('目录未被动', os.path.isdir(os.path.join(CARD, '空壳2')))
+bad3 = restore_dirs(CARD, ['../专辑B'])
+check('restore_dirs 的越界 dest 被拒', not bad3['restored'] and bad3['conflicts'], bad3)
 
 try:
     os.remove(cache_file(CARD))

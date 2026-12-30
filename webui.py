@@ -1179,7 +1179,7 @@ function filtered(){
 /* ---------- 音质档位：只看容器和头部写的采样率/位深 ---------- */
 // 注意：这里判的是「档位」，不是「真假」。128k 转出来的 FLAC 一样是 24/96，
 // 数据层看不出来；要判真假只能画频谱。所以别拿这个结果当「真无损」用。
-const LOSSY_EXTS = ['.mp3', '.aac', '.ogg', '.opus', '.wma'];
+const LOSSY_EXTS = ['.mp3', '.aac', '.ogg', '.opus', '.wma', '.mp2', '.ac3', '.dts'];
 const LOSSLESS_EXTS = ['.flac', '.ape', '.wav', '.aif', '.aiff', '.wv', '.tak', '.alac', '.m4b'];
 // 索引里 ext 存的是不带点的（flac），测试假数据里带点，两种都认
 const extOf = f => { const e = String(f.ext || '').toLowerCase(); return e && e[0] !== '.' ? '.' + e : e; };
@@ -1611,13 +1611,14 @@ async function m3uPick(){
   if (j.error) return toast(j.error);
   if (!j.items.length) return toast('这个目录下没有找到 .m3u / .m3u8', 5000);
   maskItems = j.items;
-  openMask(`选择要载入的 m3u（共 ${j.items.length} 个）`,
+  openMask(`选择要载入的 m3u（共 ${j.items.length} 个${j.truncated ? '，达到上限仅显示前 ' + j.items.length + ' 个' : ''}）`,
     j.items.map((m, i) => `
       <div class="mrow" data-i="${i}">
         <span class="nm">${esc(m.name)}</span>
         <span class="dr">${esc(m.rel)}</span>
         <span class="sz">${fmtSize(m.size)}</span>
-      </div>`).join(''));
+      </div>`).join('')
+    + (j.truncated ? `<div class="empty">列表超过上限，仅显示前 ${j.items.length} 个；请用页②或缩小目录范围</div>` : ''));
   $('#maskBody').querySelectorAll('.mrow').forEach(el => {
     el.onclick = () => { const m = maskItems[+el.dataset.i]; if (m) m3uLoad(m.path); };
   });
@@ -1661,7 +1662,8 @@ async function findM3U(){
   const j = await api('/api/find_m3u', {root});
   if (j.error) return toast(j.error);
   m3us = j.items; mChosen.clear();
-  $('#mstat').textContent = `${j.count} 个 m3u`;
+  $('#mstat').textContent = `${j.count} 个 m3u` +
+    (j.truncated ? `（达到上限，仅显示前 ${j.count} 个）` : '');
   const box = $('#mlist');
   box.innerHTML = m3us.length ? m3us.map(m => `
     <div class="row" data-p="${esc(m.path)}" onclick="this.querySelector('input').click()">

@@ -20,8 +20,8 @@ from indexer import (JOBS, _job_new, _repair_worker, _retag_worker, _scan_worker
                      _verify_worker)
 import lyrics as lyriclib
 from m3u import (M3U_LIMIT, build_lines, find_m3u, missing_rels, norm_sep,
-                 parse_m3u, read_any, rewrite_one, rewrite_one_preview,
-                 write_text)
+                 parse_m3u, read_any, replace_rels, rewrite_one,
+                 rewrite_one_preview, write_text)
 from webui import HTML
 
 # ---------------------------------------------------------------- m3u 失效项找替代
@@ -479,6 +479,91 @@ class Handler(BaseHTTPRequestHandler):
                 r['fixable'] = 0
             return r
 
+        if path == '/api/m3u_check':
+            # 全卡播放列表体检：一次扫出每个 m3u 的死链，并给死链找同曲候选。
+            # 只读，不写任何文件；修复走 /api/m3u_fix。
+            root = os.path.abspath(d.get('root') or '')
+            if not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            crn = os.path.normcase(root).rstrip(os.sep) + os.sep
+            if d.get('paths'):
+                items = []
+                for p in d['paths']:
+                    if not os.path.normcase(os.path.abspath(p)).startswith(crn):
+                        continue
+                    if os.path.isfile(p):
+                        items.append({'path': p})
+            else:
+                items = find_m3u(root)
+            c = load_cache(root)
+            files = c['files'] if c else []
+            by_rel = {f['rel']: f for f in files}
+            idx = _alt_index(files) if files else {}
+            results, n_ent, n_miss, n_fix = [], 0, 0, 0
+            for m in items:
+                p = m['path']
+                try:
+                    r = parse_m3u(p, root)
+                except Exception as e:
+                    results.append({'path': p, 'name': os.path.basename(p),
+                                    'error': '%s: %s' % (type(e).__name__, e)})
+                    continue
+                miss = []
+                for e in r['entries']:
+                    if os.path.isfile(os.path.join(root, e['rel'].replace('/', os.sep))):
+                        continue
+                    title = ((by_rel.get(e['rel']) or {}).get('tag') or {}).get('title') or ''
+                    miss.append({'rel': e['rel'], 'alts': _alts_for(e['rel'], title, idx) if idx else []})
+                fixable = sum(1 for x in miss if x['alts'])
+                results.append({
+                    'path': p, 'rel': r['rel'], 'name': r['name'],
+                    'count': r['count'], 'missing': len(miss), 'fixable': fixable,
+                    'unresolved': len(r['unresolved']), 'encoding': r['encoding'],
+                    # 明细上限 200 条，超出必须明说（截断不许静默）
+                    'missing_items': miss[:200], 'missing_more': max(0, len(miss) - 200),
+                })
+                n_ent += r['count']
+                n_miss += len(miss)
+                n_fix += fixable
+            return {'ok': True, 'items': results, 'count': len(results),
+                    'entries': n_ent, 'missing': n_miss, 'fixable': n_fix,
+                    'has_index': bool(files),
+                    'truncated': not d.get('paths') and len(items) >= M3U_LIMIT}
+
+        if path == '/api/m3u_fix':
+            # 体检后的批量换版本：把死链换成选中的候选路径，保留原行写法。
+            # 与 /api/rewrite 同口径：只动当前卡上的列表。
+            root = os.path.abspath(d.get('root') or '')
+            if not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            crn = os.path.normcase(root).rstrip(os.sep) + os.sep
+            fixes = d.get('fixes') or []
+            if not fixes:
+                return {'error': '没有要修复的列表'}
+            results = []
+            for fx in fixes:
+                p = str(fx.get('path') or '')
+                if not os.path.normcase(os.path.abspath(p)).startswith(crn):
+                    results.append({'path': p, 'error': '只能修复当前卡上的列表'})
+                    continue
+                if not os.path.isfile(p):
+                    results.append({'path': p, 'error': '文件不存在'})
+                    continue
+                mapping = {}
+                for ch in fx.get('changes') or []:
+                    a = str(ch.get('from') or '').replace('\\', '/').strip('/')
+                    b = str(ch.get('to') or '').replace('\\', '/').strip('/')
+                    if a and b:
+                        mapping[a] = b
+                if not mapping:
+                    results.append({'path': p, 'error': '没有选中任何替换'})
+                    continue
+                try:
+                    results.append(replace_rels(p, root, mapping, bool(d.get('backup', True))))
+                except Exception as e:
+                    results.append({'path': p, 'error': '%s: %s' % (type(e).__name__, e)})
+            return {'results': results}
+
         if path == '/api/rewrite':
             paths = d.get('paths') or []
             card_root = d.get('card_root') or ''
@@ -646,6 +731,78 @@ class Handler(BaseHTTPRequestHandler):
                 return {'error': '卡根目录无效'}
             paths = d.get('paths') or d.get('orphans') or []
             return lyriclib.hide_many(root, paths)
+
+        # ---- 歌词：批量补齐缺词（后台任务 + 预览 + 批量保存） ----
+        if path == '/api/lyric_batch_start':
+            root = os.path.abspath(d.get('root') or '')
+            if not os.path.isdir(root):
+                return {'error': '卡根目录无效'}
+            if not load_cache(root):
+                return {'error': '还没有这个卡的索引，先在页① 扫描 / 载入'}
+            where = d.get('where') if d.get('where') in ('same', 'lrc', 'root') else 'same'
+            try:
+                delay = max(0.0, min(5.0, float(d.get('delay') if d.get('delay') is not None else 0.5)))
+            except (TypeError, ValueError):
+                delay = 0.5
+            job = _job_new('lybatch', root, '')
+            threading.Thread(target=lyriclib.batch_worker, args=(job,),
+                             kwargs={'where': where, 'lyric_dir': d.get('lyric_dir') or '',
+                                     'delay': delay, 'rels': d.get('rels') or None},
+                             daemon=True).start()
+            return {'job': job['id']}
+
+        if path == '/api/lyric_batch_status':
+            job = JOBS.get(d.get('id') or '')
+            if not job or job.get('kind') != 'lybatch':
+                return {'error': '任务不存在或已结束'}
+            items = job.get('items') or []
+            counts = {k: sum(1 for x in items if x.get('status') == k)
+                      for k in ('ok', 'suspect', 'none', 'error')}
+            return {'id': job['id'], 'phase': job['phase'],
+                    'done': job['done'], 'total': job['total'],
+                    'current': job['current'], 'counts': counts,
+                    'skipped_instr': job.get('skipped_instr', 0),
+                    'elapsed': round((job['t1'] or time.time()) - job['t0'], 1),
+                    'error': job['error']}
+
+        if path == '/api/lyric_batch_result':
+            job = JOBS.get(d.get('id') or '')
+            if not job or job.get('kind') != 'lybatch':
+                return {'error': '任务不存在或已结束'}
+            # 正文可能几 KB 一条，几千首就是几十 MB：列表只给预览，全文走 lyric_batch_text
+            items = []
+            for it in job.get('items') or []:
+                x = {k: v for k, v in it.items() if k != 'text'}
+                text = it.get('text') or ''
+                x['chars'] = len(text)
+                x['preview'] = text.lstrip('\ufeff \t\r\n')[:160]
+                items.append(x)
+            return {'ok': True, 'phase': job['phase'], 'items': items,
+                    'skipped_instr': job.get('skipped_instr', 0)}
+
+        if path == '/api/lyric_batch_text':
+            job = JOBS.get(d.get('id') or '')
+            if not job or job.get('kind') != 'lybatch':
+                return {'error': '任务不存在或已结束'}
+            rel = str(d.get('rel') or '').replace('\\', '/').strip('/')
+            for it in job.get('items') or []:
+                if it['rel'] == rel:
+                    if not it.get('text'):
+                        return {'error': '这一条没有歌词正文'}
+                    return {'ok': True, 'rel': rel, 'text': it.get('text') or ''}
+            return {'error': '这一条没有结果'}
+
+        if path == '/api/lyric_batch_apply':
+            job = JOBS.get(d.get('id') or '')
+            if not job or job.get('kind') != 'lybatch':
+                return {'error': '任务不存在或已结束'}
+            rels = [str(x) for x in (d.get('rels') or []) if x]
+            if not rels:
+                return {'error': '没有勾选要保存的条目'}
+            where = d.get('where') if d.get('where') in ('same', 'lrc', 'root') else 'same'
+            return lyriclib.batch_apply(job['root'], job.get('items') or [], rels,
+                                        where, d.get('lyric_dir') or '',
+                                        bool(d.get('overwrite')))
 
         if path == '/api/reveal':
             p = d.get('path') or ''

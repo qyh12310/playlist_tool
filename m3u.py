@@ -215,3 +215,92 @@ def rewrite_one_preview(path, lines, card_root, mode, prefix, sep):
     return {'path': path, 'changed': changed,
             'total': len([x for x in out if x.strip() and not x.lstrip().startswith('#')]),
             'before': lines[:6], 'after': out[:6], 'dry': True}
+
+
+def _safe_card_rel(s):
+    """卡内相对路径才合法：.. 能跳出卡根，带盘符的绝对路径 likewise 不收。"""
+    s = str(s or '').replace('\\', '/').strip().strip('/')
+    if not s or '..' in s.split('/') or ':' in s.split('/')[0]:
+        return None
+    return s
+
+
+def _rebuild_line(s, new_rel, m3u_dir, card_root):
+    """按原行的写法重建路径：设备前缀（A:\\ / TF1: / /mnt/mmc/）、本机盘符、
+    POSIX 绝对、相对，各保各的风格与分隔符——换版本不该顺带改路径写法。"""
+    m = DEVICE_RE.match(s)
+    if m:
+        prefix = m.group(0)                    # 含尾部分隔符，如 'A:\' / 'TF1:/'
+        sep = prefix[-1]
+        return prefix + new_rel.replace('/', sep)
+    if s.startswith(MMC_PREFIX):
+        return MMC_PREFIX + new_rel
+    if os.path.isabs(s):
+        drive, _rest = os.path.splitdrive(s)
+        if drive:
+            sep = '\\' if '\\' in s else '/'
+            return drive + sep + new_rel.replace('/', sep)
+        return '/' + new_rel                   # /music/x.flac 这类按卡根算的写法
+    sep = '\\' if '\\' in s else '/'
+    full = os.path.join(card_root, new_rel.replace('/', os.sep))
+    return norm_sep(os.path.relpath(full, m3u_dir), sep)
+
+
+def replace_rels(path, card_root, mapping, backup=True):
+    """把 m3u 里指定条目换成新路径（体检修复用）。mapping: {旧rel: 新rel}，
+    都是相对卡根、'/' 分隔。只动命中的行，其余原样；编码与换行风格跟随原文件。
+    新路径必须仍在卡内且文件存在，否则该条跳过并记入 skipped。"""
+    lines, src_enc = read_any(path)
+    try:
+        with open(path, 'rb') as f:
+            crlf = b'\r\n' in f.read(8192)
+    except OSError:
+        crlf = True
+    m3u_dir = os.path.dirname(os.path.abspath(path))
+    root = os.path.abspath(card_root)
+    clean, skipped = {}, []
+    for a0, b0 in (mapping or {}).items():
+        a, b = _safe_card_rel(a0), _safe_card_rel(b0)
+        if not a or not b:
+            skipped.append({'from': str(a0), 'to': str(b0), 'err': '路径非法（只接受卡内相对路径）'})
+            continue
+        if not os.path.isfile(os.path.join(root, b.replace('/', os.sep))):
+            skipped.append({'from': a, 'to': b, 'err': '新路径的文件不存在'})
+            continue
+        clean[a] = b
+    out, changed, used = [], 0, set()
+    for raw in lines:
+        s = raw.rstrip('\r\n')
+        if not s.strip() or s.lstrip().startswith('#'):
+            out.append(s)
+            continue
+        tail = _line_tail(s, m3u_dir, root)
+        key = tail.strip('/') if tail is not None else None
+        if key is None or key not in clean:
+            out.append(s)
+            continue
+        new = _rebuild_line(s, clean[key], m3u_dir, root)
+        changed += int(new != s)
+        used.add(key)
+        out.append(new)
+    for a in clean:
+        if a not in used:
+            skipped.append({'from': a, 'to': clean[a], 'err': '列表里没找到这一条'})
+    result = {'path': path, 'changed': changed, 'skipped': skipped,
+              'total': len([x for x in out if x.strip() and not x.lstrip().startswith('#')]),
+              'src_encoding': src_enc}
+    if changed:
+        if backup:
+            bak = path + '.bak'
+            if not os.path.exists(bak):
+                try:
+                    with open(bak, 'wb') as f:
+                        f.write(open(path, 'rb').read())
+                    result['backup'] = bak
+                except OSError:
+                    pass
+        write_text(path, out, src_enc, crlf)
+        result['written'] = True
+    else:
+        result['written'] = False
+    return result

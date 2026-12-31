@@ -220,6 +220,34 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
 .lymrow .lm.ok{color:#6fcf97;border-color:#6fcf9755}
 .lymrow .lm.no{color:#ff8f8f;border-color:#ff8f8f55}
 .kindtag{flex:none;font-size:10px;padding:0 5px;border-radius:3px;border:1px solid #8b93a755;color:#9fb0cc}
+/* 页② 列表体检 */
+.chkrow{display:flex;gap:8px;align-items:center;padding:5px 10px;border-bottom:1px solid #1d2129;font-size:12px}
+.chkrow:hover{background:#1b2029}
+.chkrow input[type=checkbox]{accent-color:var(--acc);margin:0;flex:none}
+.chkrow .nm{flex:0 1 26%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e6ecf7}
+.chkrow .dr{flex:1;min-width:0;color:#66708a;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;text-align:right}
+.chkrow .ct{flex:none;color:#8b93a7;font-size:11px;white-space:nowrap}
+.chkrow .ct b.bad{color:#ff9b9b}
+.chkrow .ct b.fix{color:#6fcf97}
+.chkrow button{padding:2px 7px;font-size:11px;flex:none}
+.chkdet{display:flex;gap:8px;align-items:center;padding:4px 10px 4px 34px;font-size:11px;background:#141a24;border-bottom:1px solid #1a1f28}
+.chkdet .old{flex:0 1 38%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#ff9b9b}
+.chkdet select{flex:1;min-width:0;font-size:11px;padding:2px 4px}
+.chkdet .noalt{flex:1;color:#66708a}
+/* 页⑥ 批量补齐缺词 */
+.lybrow{display:flex;gap:8px;align-items:center;padding:5px 10px;border-bottom:1px solid #1d2129;font-size:12px}
+.lybrow:hover{background:#1b2029}
+.lybrow input[type=checkbox]{accent-color:var(--acc);margin:0;flex:none}
+.lybrow .lnm{flex:0 1 24%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e6ecf7}
+.lybrow .lar{flex:0 1 13%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#8e9ab3;font-size:11px}
+.lybrow .lm{flex:none;font-size:10px;padding:1px 6px;border-radius:9px;border:1px solid #8b93a755;color:#8b93a7;cursor:help}
+.lybrow .lm.ok{color:#6fcf97;border-color:#6fcf9755}
+.lybrow .lm.mid{color:#e8c46a;border-color:#6a5a24}
+.lybrow .lm.no{color:#ff8f8f;border-color:#ff8f8f55}
+.lybrow .lc{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#8e9ab3;font-size:11px}
+.lybrow button{padding:2px 7px;font-size:11px;flex:none}
+.lybprev{padding:6px 10px 6px 34px;background:#141a24;border-bottom:1px solid #1a1f28}
+.lybprev pre{height:150px;border-top:none}
 </style></head><body>
 
 <header>
@@ -331,6 +359,16 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
           <button class="ghost" id="plRmSel" onclick="rmSel()" disabled
             title="从列表里去掉勾选的条目（不动文件）">移除 (0)</button>
         </div>
+        <div class="bar">
+          <button class="ghost" onclick="plDedup()" title="去掉列表里重复的条目（保留第一次出现的位置）">去重</button>
+          <button class="ghost" onclick="plShuffle()" title="随机打乱顺序（ Fisher-Yates 洗牌）">洗牌</button>
+          <button class="ghost" id="plDurBtn" onclick="plSortDur()"
+            title="按标签时长排序；没有时长的排在最后。再点一次反向">按时长排序</button>
+          <button class="ghost" onclick="plSplitOpen()"
+            title="每 N 首拆成一个 m3u 分别保存（播放器对单个列表长度有限制时用）">拆分保存…</button>
+          <span style="flex:1"></span>
+          <span id="plCap" class="dim2" title="列表总大小 / 卡剩余空间（剩余以最近一次刷新盘符为准）"></span>
+        </div>
         <div class="list" id="pl"><div class="empty">左边勾歌 → 「加入列表」<br>列表内可拖动排序</div></div>
       </div>
     </div>
@@ -383,12 +421,26 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
       <select id="drv2" style="min-width:230px"></select>
       <button class="ghost" onclick="syncDrv2()">同步上面的选择</button>
       <button class="pri" onclick="findM3U()">扫描卡上的 m3u</button>
+      <button class="ghost" onclick="m3uCheck()"
+        title="一次检查卡上所有 m3u：统计死链、找同曲候选，可批量换版本">体检所有列表</button>
       <span id="mstat" class="tag">未扫描</span>
       <span style="flex:1"></span>
       <button class="ghost" onclick="checkM(true)">全选</button>
       <button class="ghost" onclick="checkM(false)">取消</button>
     </div>
     <div class="list" id="mlist"><div class="empty">扫描后勾选要修的播放列表，多选可批量处理</div></div>
+    <div id="chkWrap" style="display:none;flex:none;border-top:1px solid var(--line)">
+      <div class="bar" style="background:#141821">
+        <b style="font-size:12px">列表体检</b>
+        <span id="chkSum" class="tag"></span>
+        <span style="flex:1"></span>
+        <button class="ghost" onclick="chkPickAll(true)">全选可修</button>
+        <button class="ghost" onclick="chkPickAll(false)">全不选</button>
+        <button class="ghost" onclick="m3uCheck()">重新体检</button>
+        <button class="pri" id="chkFix" onclick="chkFixSel()" disabled>修复勾选的列表</button>
+      </div>
+      <div class="list" id="chkList" style="max-height:34vh;flex:none"></div>
+    </div>
     <div class="cfg">
       <label>改成</label>
       <select id="rmode">
@@ -533,6 +585,8 @@ pre{margin:0;padding:8px 10px;background:#0d0f14;border-top:1px solid var(--line
         <option value="root">存到根歌词目录</option>
       </select>
       <button class="pri" onclick="lyScan()">检测歌词</button>
+      <button class="ghost" id="lyBatchBtn" onclick="lyBatchOpen()"
+        title="给所有缺歌词的歌排队搜双源，按歌名/歌手/时长挑最优，预览后批量保存">批量补齐缺词…</button>
     </div>
     <div class="bar">
       <input id="lyQ" type="text" placeholder="搜索：歌名 / 歌手 / 文件夹（空格分词）" oninput="lyRender()" style="flex:1;min-width:140px">
@@ -1397,6 +1451,7 @@ function renderPl(){
   rb.disabled = !selN; rb.textContent = `移除 (${selN})`;
   const pa = $('#playAll');
   pa.disabled = !pl.length; pa.textContent = `▶ 全部`;
+  updPlCap(byRel);
 
   const qs = plQuery();
   const vis = [];
@@ -1538,6 +1593,112 @@ function moveSel(d){
 }
 function sortPl(){ pl.sort((a,b)=> a.split('/').pop().localeCompare(b.split('/').pop(),'zh')); renderPl(); }
 
+/* ---------- 队列小工具：去重 / 洗牌 / 时长排序 / 拆分 + 容量对照 ---------- */
+/* queue-pure-begin */
+function plDedupArr(arr){ const seen = new Set(), out = [];
+  for (const r of arr){ if (!seen.has(r)){ seen.add(r); out.push(r); } } return out; }
+function shuffleArr(arr, rnd){ rnd = rnd || Math.random; const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--){ const j = Math.floor(rnd() * (i + 1));
+    const t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
+function splitArr(arr, n){ n = Math.max(1, Math.floor(Number(n) || 1)); const out = [];
+  for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n)); return out; }
+function durSortArr(arr, byRel, desc){
+  const durOf = r => (((byRel[r] || {}).tag) || {}).dur || 0;
+  return arr.slice().sort((a, b) => { const da = durOf(a), db = durOf(b);
+    if (!da && !db) return 0; if (!da) return 1; if (!db) return -1;   // 没时长的永远排最后
+    return desc ? db - da : da - db; }); }
+function plCapacity(list, byRel, freeBytes){
+  let size = 0, dur = 0, unknown = 0;
+  for (const r of list){ const f = byRel[r];
+    if (!f){ unknown++; continue; } size += f.size || 0; dur += (f.tag || {}).dur || 0; }
+  return {size, dur, unknown, free: freeBytes || 0, over: !!freeBytes && size > freeBytes}; }
+/* queue-pure-end */
+const fmtDurLong = s => s >= 3600 ? (s/3600).toFixed(1) + ' 小时' : fmtT(s);
+function updPlCap(byRel){
+  if (!byRel){ byRel = {}; files.forEach(f => byRel[f.rel] = f); }
+  const drv = driveOf($('#drv').value);
+  const freeB = drv && drv.free_gb ? Math.round(drv.free_gb * 1073741824) : 0;
+  const cap = plCapacity(pl, byRel, freeB);
+  const el = $('#plCap');
+  el.textContent = pl.length
+    ? `${fmtSize(cap.size)}${cap.dur ? ' · ' + fmtDurLong(cap.dur) : ''}`
+      + (cap.unknown ? ` · ${cap.unknown} 首不在索引` : '')
+      + (freeB ? ` / 卡剩 ${fmtSize(freeB)}` : '')
+    : '';
+  el.style.color = cap.over ? '#ff9b9b' : '';
+  el.title = cap.over ? '列表总大小已超过卡剩余空间（剩余以最近一次刷新盘符为准）'
+                      : '列表总大小 / 卡剩余空间（剩余以最近一次刷新盘符为准）';
+}
+function plDedup(){
+  const n = pl.length; pl = plDedupArr(pl);
+  plAltOpen = -1; renderPl();
+  toast(n - pl.length ? `已去掉 ${n - pl.length} 条重复条目` : '列表里没有重复条目');
+}
+function plShuffle(){
+  if (pl.length < 2) return toast('列表至少要有 2 首才能洗牌');
+  pl = shuffleArr(pl); plAltOpen = -1; renderPl(); toast('已随机打乱顺序');
+}
+let plDurDesc = false;
+function plSortDur(){
+  if (!pl.length) return toast('列表是空的');
+  const byRel = {}; files.forEach(f => byRel[f.rel] = f);
+  pl = durSortArr(pl, byRel, plDurDesc);
+  plDurDesc = !plDurDesc;
+  $('#plDurBtn').textContent = plDurDesc ? '时长 ↓' : '时长 ↑';
+  plAltOpen = -1; renderPl();
+}
+function plSplitOpen(){
+  if (!pl.length) return toast('列表是空的');
+  openMask('拆分保存', `
+    <div style="padding:12px;display:flex;flex-direction:column;gap:8px;min-width:min(520px,86vw)">
+      <div class="dim2">当前列表 ${pl.length} 首。每 N 首拆成一个 m3u 分别保存，文件名自动加 _part01、_part02…<br>
+      保存位置、路径写法、编码等跟随页① 下方当前设置（${esc(outDir() || '卡根目录')} / ${esc($('#mode').value)} / ${esc($('#enc').value)}）。</div>
+      <div style="display:flex;gap:6px;align-items:center">
+        <span class="dim2">每份首数</span>
+        <input id="plSplitN" type="number" min="1" value="100" style="width:90px" oninput="plSplitUpd()">
+        <span id="plSplitInfo" class="dim2"></span>
+      </div>
+      <div style="display:flex;gap:6px;justify-content:flex-end">
+        <button class="ghost" onclick="closeMask()">取消</button>
+        <button class="pri" onclick="plSplitDo()">拆分并保存</button>
+      </div>
+    </div>`);
+  plSplitUpd();
+}
+function plSplitUpd(){
+  const n = Math.max(1, Math.floor(+($('#plSplitN').value) || 0));
+  const el = $('#plSplitInfo');
+  if (el) el.textContent = `将拆成 ${Math.ceil(pl.length / n)} 份`;
+}
+async function plSplitDo(){
+  const n = Math.floor(+($('#plSplitN').value) || 0);
+  if (n < 1) return toast('每份至少 1 首');
+  const parts = splitArr(pl, n);
+  if (!confirm(`把 ${pl.length} 首拆成 ${parts.length} 份（每份 ≤ ${n} 首），保存到「${outDir() || '卡根目录'}」，继续？`)) return;
+  const chk = await api('/api/check_missing', {root: $('#drv').value, rels: pl});
+  if (chk.error) return toast(chk.error);
+  if ((chk.missing || []).length &&
+      !confirm(`有 ${chk.missing.length} 条指向的文件已不存在，会被原样写进列表。仍要继续？`)) return;
+  const fname = $('#fname').value.trim() || 'Playlist1';
+  const base = fname.replace(/\.m3u8?$/i, '');
+  const is8 = /\.m3u8$/i.test(fname);
+  let okN = 0; const errs = [];
+  for (let i = 0; i < parts.length; i++){
+    const body = Object.assign(cfg(), {rels: parts[i], overwrite: '',
+      name: `${base}_part${String(i + 1).padStart(2, '0')}${is8 ? '.m3u8' : '.m3u'}`});
+    const j = await api('/api/save', body);
+    if (j.error){ errs.push(`第 ${i + 1} 份：${j.error}`); break; }
+    okN++;
+  }
+  closeMask();
+  toast(`拆分保存：${okN}/${parts.length} 份成功` + (errs.length ? `，${errs[0]}` : '')
+    + (okN ? `（${base}_part01…）` : ''), 8000);
+}
+async function quietDrives(){
+  // 只刷新盘符数据（容量对照用）。绝不能走 refreshDrives/setRoot——那会重置已载入的 m3u 来源
+  try{ const j = await api('/api/drives'); if (j.drives) drives = j.drives; }catch(e){}
+}
+
 function outDir(){
   const v = $('#outmode').value;
   return v === '__custom' ? $('#outdir').value.trim() : v;
@@ -1557,6 +1718,7 @@ function cfg(){
 }
 async function preview(){
   if (!pl.length) return toast('列表是空的');
+  await quietDrives(); updPlCap();
   const j = await api('/api/save', Object.assign(cfg(), {dry_run:true}));
   if (j.error) return toast(j.error);
   const miss = j.missing || [];
@@ -1569,6 +1731,7 @@ async function preview(){
 }
 async function save(overwrite){
   if (!pl.length) return toast('列表是空的');
+  await quietDrives(); updPlCap();
   const body = cfg();
   // 写盘前先确认列表里没有「指向空气」的行：换版本之后仍可能剩下几条没候选的
   const chk = await api('/api/check_missing', {root: body.root, rels: body.rels});
@@ -1692,6 +1855,118 @@ async function rewrite(dry){
     : `${dry?'【预览】':'【已写入】'} ${r.path}\n  改动 ${r.changed}/${r.total} 行\n  原: ${r.before[0]||''}\n  新: ${r.after[0]||''}`).join('\n\n');
   $('#rpv').textContent = out;
   toast(dry ? `预览完成：共 ${rs.length} 个文件` : `已处理 ${rs.filter(r=>r.written).length} 个文件`);
+}
+
+/* ---------- 页2 列表体检：死链统计 + 批量换版本 ---------- */
+let chkData = null, chkSel = new Set(), chkOpen = -1, chkPick = {};
+async function m3uCheck(){
+  const root = $('#drv2').value || $('#drv').value;
+  if (!root) return toast('先选卡根目录');
+  $('#chkWrap').style.display = '';
+  $('#chkSum').textContent = '体检中…';
+  $('#chkList').innerHTML = '<div class="empty">逐个检查 m3u 的死链…</div>';
+  const j = await api('/api/m3u_check', {root});
+  if (j.error){ $('#chkSum').textContent = j.error; $('#chkList').innerHTML = ''; return toast(j.error); }
+  chkData = j; chkOpen = -1; chkPick = {}; chkSel = new Set();
+  j.items.forEach((it, i) => {
+    if (it.error) return;
+    chkPick[it.path] = {};
+    (it.missing_items || []).forEach(x => {
+      if (x.alts && x.alts.length) chkPick[it.path][x.rel] = x.alts[0].rel;   // 默认取第一个候选
+    });
+    if (it.fixable) chkSel.add(it.path);
+  });
+  chkRender();
+}
+function chkRender(){
+  const j = chkData; if (!j) return;
+  $('#chkSum').textContent = `${j.count} 个列表 · ${j.entries} 条 · 死链 ${j.missing} · 可修 ${j.fixable}`
+    + (j.has_index ? '' : '（没有索引，找不到候选——先在页①扫描）')
+    + (j.truncated ? `（达到上限，仅体检前 ${j.count} 个）` : '');
+  const box = $('#chkList');
+  if (!j.items.length){
+    box.innerHTML = '<div class="empty">卡上没有 .m3u / .m3u8</div>';
+  } else box.innerHTML = j.items.map((it, i) => {
+    if (it.error)
+      return `<div class="chkrow"><span class="nm">${esc(it.name)}</span><span class="ct" style="color:#ff9b9b">读取失败：${esc(it.error)}</span></div>`;
+    const picks = chkPick[it.path] || {};
+    const chosenN = Object.values(picks).filter(Boolean).length;
+    let html = `<div class="chkrow">
+      <input type="checkbox" ${it.fixable ? '' : 'disabled'} ${chkSel.has(it.path) ? 'checked' : ''}
+        onchange="chkToggle(${i},this.checked)">
+      <span class="nm" title="${escA(it.rel)}">${esc(it.name)}</span>
+      <span class="ct">${it.count} 条${it.missing ? ` · <b class="bad">缺 ${it.missing}</b>` : ' · 全在'}${it.fixable ? ` · <b class="fix">可修 ${it.fixable}</b>` : ''}${it.unresolved ? ` · ${it.unresolved} 行无法识别` : ''}</span>
+      <span class="dr">${esc(it.rel)}</span>
+      ${it.missing ? `<button class="ghost" onclick="chkExpand(${i})">${chkOpen === i ? '收起' : '详情'}</button>` : ''}
+      ${it.fixable ? `<button class="ghost" onclick="chkFixOne(${i})">修复这个 (${chosenN})</button>` : ''}
+      <button class="ghost" onclick="chkLoad(${i})" title="载入到页①继续编辑">载入</button>
+    </div>`;
+    if (chkOpen === i){
+      html += (it.missing_items || []).map((x, k) => {
+        const cur = picks[x.rel] || '';
+        if (!x.alts || !x.alts.length)
+          return `<div class="chkdet"><span class="old" title="${escA(x.rel)}">${esc(x.rel.split('/').pop())}</span><span class="noalt">没有同曲候选（可「载入」到页①手动搜）</span></div>`;
+        return `<div class="chkdet"><span class="old" title="${escA(x.rel)}">${esc(x.rel.split('/').pop())}</span>
+          <select onchange="chkSetPick(${i},${k},this.value)">
+            <option value="">不替换</option>
+            ${x.alts.map(a => `<option value="${escA(a.rel)}" ${cur === a.rel ? 'selected' : ''}>${esc(a.title)}${a.artist ? ' — ' + esc(a.artist) : ''}［${esc(a.why)}${a.dur ? ' ' + mmss(a.dur) : ''}］</option>`).join('')}
+          </select></div>`;
+      }).join('')
+      + (it.missing_more ? `<div class="chkdet"><span class="noalt">…另有 ${it.missing_more} 条死链未展开（先修这些，再重新体检）</span></div>` : '');
+    }
+    return html;
+  }).join('');
+  const go = $('#chkFix');
+  go.disabled = !chkSel.size;
+  go.textContent = `修复勾选的列表 (${chkSel.size})`;
+}
+function chkToggle(i, on){
+  const it = chkData.items[i]; if (!it) return;
+  on ? chkSel.add(it.path) : chkSel.delete(it.path);
+  chkRender();
+}
+function chkPickAll(on){
+  chkSel = new Set(on ? chkData.items.filter(x => x.fixable).map(x => x.path) : []);
+  chkRender();
+}
+function chkExpand(i){ chkOpen = chkOpen === i ? -1 : i; chkRender(); }
+function chkSetPick(i, k, val){
+  const it = chkData.items[i]; if (!it) return;
+  const x = (it.missing_items || [])[k]; if (!x) return;
+  if (val) chkPick[it.path][x.rel] = val;
+  else delete chkPick[it.path][x.rel];
+  chkRender();
+}
+function chkFixOne(i){ const it = chkData.items[i]; if (it) chkFix([it.path]); }
+function chkFixSel(){ chkFix([...chkSel]); }
+async function chkFix(paths){
+  const root = $('#drv2').value || $('#drv').value;
+  const fixes = [];
+  for (const p of paths){
+    const picks = chkPick[p] || {};
+    const changes = Object.entries(picks).filter(([f, t]) => t).map(([from, to]) => ({from, to}));
+    if (changes.length) fixes.push({path: p, changes});
+  }
+  if (!fixes.length) return toast('没有选中任何替换（展开「详情」挑候选）');
+  const n = fixes.reduce((s, f) => s + f.changes.length, 0);
+  if (!confirm(`将替换 ${fixes.length} 个列表里的 ${n} 条死链${$('#bak').checked ? '（保留 .bak 备份）' : ''}，继续？`)) return;
+  const j = await api('/api/m3u_fix', {root, fixes, backup: $('#bak').checked});
+  if (j.error) return toast(j.error);
+  const rs = j.results || [];
+  const okN = rs.filter(r => r.written).length;
+  const chN = rs.reduce((s, r) => s + (r.changed || 0), 0);
+  const sk = rs.reduce((s, r) => s + ((r.skipped || []).length), 0);
+  const er = rs.filter(r => r.error);
+  toast(`已修复 ${okN} 个列表、替换 ${chN} 条` + (sk ? `，跳过 ${sk} 条` : '')
+    + (er.length ? `，${er.length} 个失败：${er[0].error}` : ''), 8000);
+  await m3uCheck();
+}
+function chkLoad(i){
+  const it = chkData.items[i]; if (!it) return;
+  if (normRoot($('#drv').value) !== normRoot($('#drv2').value || $('#drv').value))
+    return toast('页①与页②的卡根目录不一致，先点「同步上面的选择」');
+  document.querySelector('.tab[data-p="p1"]').click();
+  m3uLoad(it.path);
 }
 
 /* ---------- 初始化 ---------- */
@@ -2447,6 +2722,214 @@ async function lyHideSel(){
   if (j.error) return toast(j.error, 5000);
   toast(`已隐藏 ${(j.hidden || []).length} 个` + (j.errors && j.errors.length ? `，${j.errors.length} 个失败` : ''), 6000);
   lyOrphanSel.clear(); lyData = null;
+  await lyScan(true);
+}
+
+/* ---------- 批量补齐缺词 ---------- */
+let lyBatchCtx = null;   // {id, phase, items, sel:Set, where, lyric_dir, openPrev, skippedInstr}
+const LYB_LABEL = {ok: ['有把握', 'ok'], suspect: ['存疑', 'mid'], none: ['无结果', 'no'], error: ['失败', 'no']};
+function lyBatchOpen(){
+  if (!files.length) return toast('先在页① 扫描 / 载入索引');
+  // 有正在跑的任务 / 已有结果：直接回到那个视图（关窗不会停任务）
+  if (lyBatchCtx && (lyBatchCtx.items || lyBatchCtx.phase === 'search' || lyBatchCtx.phase === 'enum')){
+    openMask('批量补齐缺词', '<div id="lyBatchBody" style="min-width:min(880px,92vw)"></div>');
+    lyBatchRender();
+    return;
+  }
+  if (!lyData || lyRoot !== ($('#drv').value || '')) return toast('先点「检测歌词」，确认哪些歌缺词');
+  const missN = files.filter(f => !lyData.matched[f.rel]).length;
+  if (!missN) return toast('没有缺歌词的歌');
+  const ldir = lyData.lyric_dir || lyDirVal() || '.downpic';
+  openMask('批量补齐缺词', '<div id="lyBatchBody" style="min-width:min(880px,92vw)"></div>');
+  $('#lyBatchBody').innerHTML = `
+    <div style="padding:12px;display:flex;flex-direction:column;gap:8px">
+      <div class="dim2">共 ${missN} 首缺词。逐首搜 酷狗 + 网易云，按 歌名/歌手/时长 挑最优候选；纯音乐 / 伴奏自动跳过。<br>
+      「有把握」= 歌名歌手都对上且时长接近；「存疑」= 部分匹配 / 歌手不一致 / 时长差大，请人工过目再保存。</div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <span class="dim2">存到</span>
+        <select id="lyBatchWhere">
+          <option value="same">同目录同名（推荐）</option>
+          <option value="lrc">同目录 LRC 子目录</option>
+          <option value="root">根歌词目录（${esc(ldir)}）</option>
+        </select>
+        <span class="dim2">速度</span>
+        <select id="lyBatchDelay">
+          <option value="0.2">快（0.2 秒/首）</option>
+          <option value="0.5" selected>标准（0.5 秒/首）</option>
+          <option value="1">温和（1 秒/首，不易被限速）</option>
+        </select>
+        <span id="lyBatchEst" class="dim2"></span>
+      </div>
+      <div style="display:flex;gap:6px;justify-content:flex-end">
+        <button class="ghost" onclick="closeMask()">取消</button>
+        <button class="pri" onclick="lyBatchStart()">开始搜索（${missN} 首）</button>
+      </div>
+    </div>`;
+  $('#lyBatchWhere').value = $('#lyWhere').value || 'same';
+  const est = () => { $('#lyBatchEst').textContent =
+    `预计 ${fmtDurLong(missN * (+$('#lyBatchDelay').value + 0.6))}（含网络耗时）`; };
+  $('#lyBatchDelay').onchange = est; est();
+}
+async function lyBatchStart(){
+  const j = await api('/api/lyric_batch_start', {root: $('#drv').value,
+    where: $('#lyBatchWhere').value, lyric_dir: lyDirVal(),
+    delay: +$('#lyBatchDelay').value});
+  if (j.error) return toast(j.error, 5000);
+  lyBatchCtx = {id: j.job, phase: 'search', items: null, sel: new Set(),
+                where: $('#lyBatchWhere').value, openPrev: -1,
+                lyric_dir: (lyData && lyData.lyric_dir) || lyDirVal()};
+  lyBatchRender();
+  lyBatchPoll();
+}
+async function lyBatchPoll(){
+  if (!lyBatchCtx) return;
+  const j = await api('/api/lyric_batch_status', {id: lyBatchCtx.id});
+  if (j.error){ lyBatchCtx.phase = 'error'; lyBatchCtx.err = j.error; lyBatchRender(); return; }
+  lyBatchCtx.phase = j.phase; lyBatchCtx.prog = j;
+  if (j.phase === 'done' || j.phase === 'cancelled' || j.phase === 'error'){
+    const r = await api('/api/lyric_batch_result', {id: lyBatchCtx.id});
+    if (!r.error){
+      lyBatchCtx.items = r.items || [];
+      lyBatchCtx.skippedInstr = r.skipped_instr || 0;
+      lyBatchCtx.sel = new Set(lyBatchCtx.items.filter(x => x.status === 'ok').map(x => x.rel));
+    }
+    lyBatchRender();
+    return;
+  }
+  lyBatchRender();
+  setTimeout(lyBatchPoll, 600);
+}
+function lyBatchRender(){
+  const body = $('#lyBatchBody'), ctx = lyBatchCtx;
+  if (!body || !ctx) return;      // 弹层已关 / 被别的弹层占用：只跑任务，不画界面
+  if (!ctx.items){
+    const j = ctx.prog || {done: 0, total: 0, current: '', elapsed: 0};
+    const pct = j.total ? Math.round(j.done * 100 / j.total) : 0;
+    const running = ctx.phase === 'search' || ctx.phase === 'enum';
+    body.innerHTML = `
+      <div style="padding:12px;display:flex;flex-direction:column;gap:8px">
+        <div class="dim2">${ctx.phase === 'error' ? '任务出错：' + esc(ctx.err || j.error || '')
+          : `搜索中 ${j.done}/${j.total} · ${pct}% · 已用 ${fmtT(j.elapsed || 0)}`}</div>
+        <div style="height:18px;background:#0f1218;border:1px solid var(--line);border-radius:4px;position:relative;overflow:hidden">
+          <div style="position:absolute;left:0;top:0;bottom:0;width:${Math.max(3, pct)}%;background:linear-gradient(90deg,#274a78,#4c8dff)"></div>
+          <span style="position:relative;font-size:11px;line-height:18px;padding:0 8px;color:#dfe8ff">${esc(j.current || '')}</span>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:6px">
+          ${running ? '<button class="ghost" onclick="lyBatchCancel()">停止（保留已完成部分）</button>' : ''}
+          <button class="ghost" onclick="closeMask()">关窗（任务继续）</button>
+        </div>
+      </div>`;
+    return;
+  }
+  const items = ctx.items;
+  const cnt = k => items.filter(x => x.status === k).length;
+  const ldir = ctx.lyric_dir || lyDirVal() || '.downpic';
+  const destOf = rel => lyTargetPath(rel, ctx.where, ldir);
+  const cap = 800, show = items.slice(0, cap);
+  const sumTxt = `有把握 ${cnt('ok')} · 存疑 ${cnt('suspect')} · 无结果 ${cnt('none')} · 失败 ${cnt('error')}`
+    + (ctx.skippedInstr ? ` · 跳过伴奏 ${ctx.skippedInstr}` : '')
+    + (ctx.phase === 'cancelled' ? '（已提前停止）' : '');
+  body.innerHTML = `
+    <div style="padding:10px 12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;border-bottom:1px solid var(--line)">
+      <span class="dim2">${sumTxt}</span>
+      <span style="flex:1"></span>
+      <span class="dim2">存到</span>
+      <select id="lyBatchWhere2" onchange="lyBatchWhereChange()">
+        <option value="same">同目录同名</option>
+        <option value="lrc">LRC 子目录</option>
+        <option value="root">根歌词目录</option>
+      </select>
+      <label class="dim2" style="display:flex;gap:4px;align-items:center;cursor:pointer">
+        <input type="checkbox" id="lyBatchOv" style="accent-color:#ff6b6b">覆盖已存在</label>
+    </div>
+    <div style="padding:6px 12px;display:flex;gap:6px;align-items:center;border-bottom:1px solid var(--line)">
+      <button class="ghost" onclick="lyBatchSel('ok')">全选有把握</button>
+      <button class="ghost" onclick="lyBatchSel('suspect')">全选存疑</button>
+      <button class="ghost" onclick="lyBatchSel(null)">全不选</button>
+      <span id="lyBatchSelCnt" class="dim2"></span>
+      <span style="flex:1"></span>
+      <button class="ghost" onclick="lyBatchReset()">重新开始</button>
+      <button class="pri" id="lyBatchGo" onclick="lyBatchApply()">保存选中到卡上</button>
+    </div>
+    <div id="lyBatchList" style="max-height:44vh;overflow:auto">
+      ${show.map((x, i) => lyBatchRow(x, i, destOf)).join('')}
+      ${items.length > cap ? `<div class="empty">仅显示前 ${cap} 条；「全选」仍作用于全部 ${items.length} 条</div>` : ''}
+    </div>`;
+  $('#lyBatchWhere2').value = ctx.where;
+  lyBatchCnt();
+}
+function lyBatchRow(x, i, destOf){
+  const [label, cls] = LYB_LABEL[x.status] || ['?', 'no'];
+  const can = x.status === 'ok' || x.status === 'suspect';
+  const c = x.cand;
+  const candTxt = c
+    ? `${c.src === 'kugou' ? '酷狗' : '网易'} · ${c.title}${c.artist ? ' — ' + c.artist : ''}`
+      + (x.dur && c.dur ? `（时长差 ${Math.abs(c.dur - x.dur)}s）` : '')
+    : (x.error || x.why || '');
+  return `<div class="lybrow">
+    <input type="checkbox" ${can ? '' : 'disabled'} ${lyBatchCtx.sel.has(x.rel) ? 'checked' : ''}
+      onchange="lyBatchToggle(${i},this.checked)">
+    <span class="lnm" title="${escA(x.rel)}">${esc(x.title)}</span>
+    <span class="lar">${esc(x.artist)}</span>
+    <span class="lm ${cls}" title="${escA(x.why || x.error || '')}">${label}</span>
+    <span class="lc" title="${escA(candTxt + ' → ' + destOf(x.rel))}">${esc(candTxt)}</span>
+    ${x.chars ? `<button class="ghost" onclick="lyBatchPrev(${i})">预览</button>` : ''}
+    ${can ? '' : `<button class="ghost" onclick="lyBatchManual(${i})" title="打开单曲搜词弹层手动找">手动搜</button>`}
+  </div>` + (lyBatchCtx.openPrev === i
+    ? `<div class="lybprev" id="lybprev${i}"><pre>载入中…</pre></div>` : '');
+}
+function lyBatchToggle(i, on){
+  const x = lyBatchCtx.items[i]; if (!x) return;
+  on ? lyBatchCtx.sel.add(x.rel) : lyBatchCtx.sel.delete(x.rel);
+  lyBatchCnt();
+}
+function lyBatchCnt(){
+  const n = lyBatchCtx.sel.size;
+  const el = $('#lyBatchSelCnt'); if (el) el.textContent = `已选 ${n} 条`;
+  const go = $('#lyBatchGo'); if (go){ go.disabled = !n; go.textContent = `保存选中到卡上 (${n})`; }
+}
+function lyBatchSel(kind){
+  lyBatchCtx.sel = new Set(lyBatchCtx.items.filter(x => kind && x.status === kind).map(x => x.rel));
+  lyBatchRender();
+}
+function lyBatchWhereChange(){
+  lyBatchCtx.where = $('#lyBatchWhere2').value;
+  lyBatchRender();
+}
+async function lyBatchPrev(i){
+  const ctx = lyBatchCtx; if (!ctx || !ctx.items) return;
+  ctx.openPrev = ctx.openPrev === i ? -1 : i;
+  lyBatchRender();
+  if (ctx.openPrev !== i) return;
+  const x = ctx.items[i];
+  const j = await api('/api/lyric_batch_text', {id: ctx.id, rel: x.rel});
+  const box = document.querySelector('#lybprev' + i + ' pre');
+  if (box) box.textContent = j.error ? j.error
+    : (j.text || '').slice(0, 5000) + ((j.text || '').length > 5000 ? '\n…' : '');
+}
+function lyBatchManual(i){
+  const x = lyBatchCtx.items[i]; if (!x) return;
+  closeMask();
+  lySearch(x.rel);
+}
+async function lyBatchCancel(){
+  await api('/api/scan_cancel', {id: lyBatchCtx.id});
+  toast('正在停止…', 1500);
+}
+function lyBatchReset(){ lyBatchCtx = null; lyBatchOpen(); }
+async function lyBatchApply(){
+  const ctx = lyBatchCtx; if (!ctx || !ctx.sel.size) return;
+  const rels = [...ctx.sel];
+  const ov = $('#lyBatchOv') && $('#lyBatchOv').checked;
+  const whereTxt = ctx.where === 'root' ? '根歌词目录' : ctx.where === 'lrc' ? 'LRC 子目录' : '同目录同名';
+  if (!confirm(`把 ${rels.length} 首的歌词存到「${whereTxt}」${ov ? '（已存在的覆盖）' : '（已存在的跳过）'}？`)) return;
+  const j = await api('/api/lyric_batch_apply', {id: ctx.id, rels, where: ctx.where,
+    lyric_dir: ctx.lyric_dir, overwrite: ov});
+  if (j.error) return toast(j.error, 5000);
+  const sk = (j.skipped || []).length, er = (j.errors || []).length;
+  toast(`已保存 ${(j.saved || []).length} 个歌词` + (sk ? `，跳过 ${sk} 个（目标已存在/无正文）` : '')
+    + (er ? `，失败 ${er} 个：${j.errors[0].error}` : ''), 8000);
+  closeMask(); lyBatchCtx = null; lyData = null;
   await lyScan(true);
 }
 

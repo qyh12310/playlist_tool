@@ -14,11 +14,12 @@ import json
 import os
 import re
 import threading
+import time
 import unicodedata
 import urllib.parse
 import urllib.request
 
-from core import is_junk_file, skip_dir
+from core import is_junk_file, load_cache, skip_dir
 
 LYRIC_EXT = '.lrc'
 _UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
@@ -264,9 +265,16 @@ def _orphan_key_scores(rel):
 def _dest_for(audio_rel, where, ldir):
     d, _, fn = audio_rel.rpartition('/')
     stem = os.path.splitext(fn)[0]
+    pre = (d + '/') if d else ''
+    if where == 'lrc':
+        return pre + 'LRC/' + stem + LYRIC_EXT
     if where == 'root':
-        return ((norm_rel(ldir) + '/') if norm_rel(ldir) else '') + stem + LYRIC_EXT
-    return (d + '/' if d else '') + stem + LYRIC_EXT
+        try:
+            ld = norm_rel(ldir)
+        except ValueError:
+            ld = ''
+        return (ld + '/' if ld else '') + stem + LYRIC_EXT
+    return pre + stem + LYRIC_EXT
 
 
 def plan_orphans(root, files, orphan_rels, matched, where='same', lyric_dir=''):
@@ -587,3 +595,186 @@ def read(root, rel, limit=400000):
     except OSError as e:
         return {'error': str(e)}
     return {'ok': True, 'text': _txt(raw), 'size': os.path.getsize(p)}
+
+
+# ---------------------------------------------------------------- 批量补齐缺词
+# 把「缺歌词的歌」排成队列逐首搜双源，按 歌名/歌手/时长 挑最优候选，
+# 分 ok（有把握）/ suspect（存疑）/ none（无结果）三档，预览后批量保存。
+# 在线调用全部复用上面的 search/fetch，打桩测试时同样只换 _http 即可。
+
+_BATCH_DUR_TOL = 15        # 时长差 ≤15s 算「对得上」（不同来源的时长有秒级舍入差）
+
+
+def _batch_norm(s):
+    """与前端单曲搜词同一口径：NFKC、小写、去括号内容、只留字母数字/CJK/假名。"""
+    return _ly_key(_LY_BR.sub(' ', s or ''))
+
+
+def _batch_score(it, want_t, want_a, dur):
+    """候选打分（越小越好），与前端 lyDoSearch 的排序一致：
+    歌名精确 > 包含 > 其它；歌手对上加分；翻唱/伴奏往后放；最后比时长差。"""
+    t = _batch_norm(it.get('title'))
+    a = _batch_norm(it.get('artist'))
+    exact = bool(want_t) and t == want_t
+    close = exact or bool(want_t and t and (want_t in t or t in want_t))
+    artist_hit = bool(want_a and a and (want_a in a or a in want_a))
+    dd = abs(int(it.get('dur') or 0) - dur) if (dur and it.get('dur')) else None
+    ktv = bool(_INSTR_RE.search(it.get('title') or '')
+               or re.search(r'(?i)翻自|翻唱|cover', it.get('title') or ''))
+    sc = ((0 if exact else 1 if close else 2) * 100000
+          + (0 if artist_hit else 1) * 20000
+          + (5000 if ktv else 0)
+          + (min(dd, 9999) if dd is not None else 9999))
+    return sc, exact, close, artist_hit, dd, ktv
+
+
+def _batch_one(f, where, ldir):
+    """一首缺词歌的完整流程：搜索 → 打分 → 定档 → 取词。返回结果条目。"""
+    t = f.get('tag') or {}
+    title = t.get('title') or _ly_strip_num(os.path.splitext(f.get('name') or '')[0])
+    artist = t.get('artist') or ''
+    dur = int(t.get('dur') or 0)
+    item = {'rel': f['rel'], 'title': title, 'artist': artist, 'dur': dur,
+            'to': _dest_for(f['rel'], where, ldir),
+            'status': 'none', 'why': '', 'cand': None, 'text': '', 'error': ''}
+    kw = (title + ' ' + artist).strip()
+    if not kw:
+        item['why'] = '没有歌名也没有文件名，无法搜索'
+        return item
+    try:
+        sr = search(kw)
+    except Exception as e:                       # noqa: BLE001 网络/解析都兜住
+        item['status'] = 'error'
+        item['error'] = '%s: %s' % (type(e).__name__, e)
+        return item
+    cands = sr.get('items') or []
+    if not cands:
+        errs = sr.get('errors') or {}
+        item['why'] = '没搜到结果' + ('（' + '；'.join('%s: %s' % kv for kv in errs.items()) + '）' if errs else '')
+        return item
+    want_t, want_a = _batch_norm(title), _batch_norm(artist)
+    scored = []
+    for i, it in enumerate(cands):
+        sc, exact, close, artist_hit, dd, ktv = _batch_score(it, want_t, want_a, dur)
+        scored.append((sc, i, it, exact, close, artist_hit, dd, ktv))
+    scored.sort(key=lambda x: (x[0], x[1]))
+    _sc, _i, best, exact, close, artist_hit, dd, ktv = scored[0]
+    item['cand'] = {'src': best.get('src'), 'id': best.get('id'),
+                    'title': best.get('title') or '', 'artist': best.get('artist') or '',
+                    'dur': int(best.get('dur') or 0), 'hashes': best.get('hashes') or []}
+    if not close:
+        item['why'] = '没有同名候选（最接近：%s）' % (best.get('title') or '?')
+        return item
+    if exact and artist_hit and not ktv and (dd is None or dd <= _BATCH_DUR_TOL):
+        item['status'] = 'ok'
+        item['why'] = '歌名/歌手一致' + ('' if dd is None else '，时长差 %ds' % dd)
+    else:
+        reasons = []
+        if not exact:
+            reasons.append('歌名只是部分匹配')
+        if not artist_hit:
+            reasons.append('歌手不一致' if (want_a and _batch_norm(best.get('artist'))) else '歌手未知')
+        if dd is not None and dd > _BATCH_DUR_TOL:
+            reasons.append('时长差 %ds' % dd)
+        if ktv:
+            reasons.append('疑似翻唱/伴奏版')
+        item['status'] = 'suspect'
+        item['why'] = '；'.join(reasons) or '需人工确认'
+    try:
+        fr = fetch(best.get('src'), best.get('id'),
+                   int(best.get('dur') or 0) or dur, best.get('hashes') or [])
+    except Exception as e:                       # noqa: BLE001
+        fr = {'error': '%s: %s' % (type(e).__name__, e)}
+    if fr.get('ok'):
+        item['text'] = fr.get('text') or ''
+    else:
+        item['status'] = 'error'
+        item['error'] = fr.get('error') or '取词失败'
+    return item
+
+
+def batch_worker(job, where='same', lyric_dir='', delay=0.5, rels=None):
+    """后台任务：逐首搜索 + 取词，限速 delay 秒/首，可取消（已完成部分保留）。
+    结果放在 job['items']，正文也在里面；保存时以这份为准，客户端只传 rels。"""
+    root = job['root']
+    try:
+        c = load_cache(root)
+        if not c:
+            job['phase'] = 'error'
+            job['error'] = '还没有这个卡的索引，先在页① 扫描 / 载入'
+            return
+        ldir = ''
+        if lyric_dir:
+            try:
+                ldir = norm_rel(lyric_dir)
+            except ValueError:
+                ldir = ''
+        s = scan(root, c['files'], ldir)
+        if not ldir:
+            ldir = s['lyric_dir']
+        matched = s['matched']
+        by_rel = {f['rel']: f for f in c['files']}
+        if rels:
+            wanted, seen = [], set()
+            for r in rels:
+                r = str(r or '').replace('\\', '/').strip('/')
+                if (r in by_rel and r not in matched and r not in seen
+                        and not _is_instrumental(by_rel[r])):
+                    wanted.append(r)
+                    seen.add(r)
+        else:
+            wanted = [f['rel'] for f in c['files']
+                      if f['rel'] not in matched and not f.get('empty')
+                      and not _is_instrumental(f)]
+        job['skipped_instr'] = sum(1 for f in c['files']
+                                   if f['rel'] not in matched and _is_instrumental(f))
+        job['total'] = len(wanted)
+        job['phase'] = 'search'
+        items = job['items'] = []
+        for rel in wanted:
+            if job['cancel']:
+                break
+            job['current'] = rel
+            items.append(_batch_one(by_rel[rel], where, ldir))
+            job['done'] += 1
+            if job['cancel']:
+                break
+            if delay > 0:
+                time.sleep(delay)
+        job['phase'] = 'cancelled' if job['cancel'] else 'done'
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        job['error'] = '%s: %s' % (type(e).__name__, e)
+        job['phase'] = 'error'
+    finally:
+        job['t1'] = time.time()
+
+
+def batch_apply(root, items, rels, where='same', lyric_dir='', overwrite=False):
+    """把选中条目的歌词写回卡上。正文以任务结果为准（客户端只传 rels）。
+    目标已存在默认跳过，overwrite=True 才覆盖；逐条返回去向 / 跳过 / 失败。"""
+    ldir = ''
+    if lyric_dir:
+        try:
+            ldir = norm_rel(lyric_dir)
+        except ValueError:
+            ldir = ''
+    where = where if where in ('same', 'lrc', 'root') else 'same'
+    by_rel = {it['rel']: it for it in items or []}
+    saved, skipped, errors = [], [], []
+    for rel in rels or []:
+        rel = str(rel or '').replace('\\', '/').strip('/')
+        it = by_rel.get(rel)
+        if not it or not it.get('text'):
+            skipped.append({'rel': rel, 'why': '没有歌词正文'})
+            continue
+        to = _dest_for(rel, where, ldir)
+        r = save(root, to, it['text'], overwrite=overwrite)
+        if r.get('ok'):
+            saved.append({'rel': rel, 'to': to, 'bytes': r.get('bytes') or 0})
+        elif r.get('conflict'):
+            skipped.append({'rel': rel, 'to': to, 'why': '目标已存在'})
+        else:
+            errors.append({'rel': rel, 'error': r.get('error') or '写入失败'})
+    return {'ok': True, 'saved': saved, 'skipped': skipped, 'errors': errors}
